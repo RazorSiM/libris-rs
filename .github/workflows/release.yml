@@ -1,0 +1,156 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      force_publish:
+        description: "Force publish even if the image tag already exists in GHCR"
+        type: boolean
+        default: false
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  packages: write
+
+jobs:
+  publish:
+    name: Build & Publish Unified Image
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version tags and image name
+        id: meta
+        run: |
+          API_VERSION=$(grep -m1 '^version = ' services/api/Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          WEB_VERSION=$(node -p "require('./apps/web/package.json').version")
+
+          if [ -z "$API_VERSION" ] || [ -z "$WEB_VERSION" ]; then
+            echo "Failed to resolve API ($API_VERSION) or WEB ($WEB_VERSION) version"
+            exit 1
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="v${API_VERSION}-web${WEB_VERSION}"
+          fi
+
+          IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="$(git rev-parse --short HEAD)"
+
+          echo "api_version=${API_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "web_version=${WEB_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "image=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved image=${IMAGE}, tag=${TAG}, short_sha=${SHORT_SHA}"
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if tag already exists in GHCR
+        id: check
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          FORCE="${{ inputs.force_publish || 'false' }}"
+
+          if [ "$FORCE" = "true" ]; then
+            echo "force_publish=true — will publish ${IMAGE}:${TAG}"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          elif docker manifest inspect "${IMAGE}:${TAG}" > /dev/null 2>&1; then
+            echo "${IMAGE}:${TAG} already exists in GHCR — skipping build & push"
+            echo "should_publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "${IMAGE}:${TAG} does not exist yet — will build & push"
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        if: steps.check.outputs.should_publish == 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.should_publish == 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build and push unified Docker image
+        if: steps.check.outputs.should_publish == 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
+            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}
+            ${{ steps.meta.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Create GitHub Release
+        if: steps.check.outputs.should_publish == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.meta.outputs.tag }}"
+          API_VERSION="${{ steps.meta.outputs.api_version }}"
+          WEB_VERSION="${{ steps.meta.outputs.web_version }}"
+          IMAGE="${{ steps.meta.outputs.image }}"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG already exists — skipping"
+          else
+            PREV_TAG=$(git describe --tags --abbrev=0 2>/dev/null || true)
+            START_TAG_ARGS=""
+            if [ -n "$PREV_TAG" ]; then
+              START_TAG_ARGS="--notes-start-tag $PREV_TAG"
+            fi
+            gh release create "$TAG" \
+              --title "Libris ${TAG}" \
+              --generate-notes \
+              $START_TAG_ARGS \
+              --notes "### Components
+- \`services/api\`: \`${API_VERSION}\`
+- \`apps/web\`: \`${WEB_VERSION}\`
+
+### Container Image
+\`\`\`bash
+docker pull ${IMAGE}:${TAG}
+\`\`\`"
+          fi
+
+      - name: Write summary
+        run: |
+          IMAGE="${{ steps.meta.outputs.image }}"
+          TAG="${{ steps.meta.outputs.tag }}"
+          echo "### Libris Release" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Tag**: \`${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **API Version**: \`${{ steps.meta.outputs.api_version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Web Version**: \`${{ steps.meta.outputs.web_version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ steps.check.outputs.should_publish }}" = "true" ]; then
+            echo "- **Published**: \`${IMAGE}:${TAG}\`, \`${IMAGE}:latest\`" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "- **Status**: Skipped (\`${IMAGE}:${TAG}\` already exists)" >> "$GITHUB_STEP_SUMMARY"
+          fi

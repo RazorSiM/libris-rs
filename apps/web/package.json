@@ -1,0 +1,37 @@
+{
+  "name": "@libris/web",
+  "version": "2.0.2",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vp dev",
+    "build": "vp build",
+    "typecheck": "vue-tsc -p tsconfig.app.json --noEmit",
+    "test": "vp test run"
+  },
+  "dependencies": {
+    "@fontsource-variable/merriweather": "catalog:",
+    "@libris/api-client": "workspace:*",
+    "@nuxt/ui": "catalog:",
+    "@pinia/colada": "catalog:",
+    "@unhead/vue": "catalog:",
+    "@vueuse/core": "catalog:",
+    "echarts": "catalog:",
+    "pinia": "catalog:",
+    "tailwindcss": "catalog:",
+    "vue": "catalog:",
+    "vue-echarts": "catalog:",
+    "vue-router": "catalog:",
+    "zod": "catalog:"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "@vitejs/plugin-vue": "catalog:",
+    "@vue/test-utils": "catalog:",
+    "happy-dom": "catalog:",
+    "typescript": "catalog:",
+    "vite": "catalog:",
+    "vite-plus": "catalog:",
+    "vue-tsc": "catalog:"
+  }
+}

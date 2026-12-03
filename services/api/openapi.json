@@ -1,0 +1,5042 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Libris API",
+    "description": "Self-hosted book management API (Pure Rust: Axum + Tokio + SQLx)",
+    "license": {
+      "name": ""
+    },
+    "version": "2.0.0"
+  },
+  "paths": {
+    "/api/admin/users": {
+      "get": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "List all users (admin only)",
+        "operationId": "index",
+        "responses": {
+          "200": {
+            "description": "Users list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/AdminUserDto"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Create a user (admin only)",
+        "operationId": "store",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "User created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminUserDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "409": {
+            "description": "Email already exists"
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}": {
+      "delete": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Delete a user and reassign their books to acting admin",
+        "operationId": "destroy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "User deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Cannot delete self or last admin"
+          },
+          "404": {
+            "description": "User not found"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Update user name or email (admin only)",
+        "operationId": "update_user",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "User updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminUserDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found"
+          },
+          "409": {
+            "description": "Email already exists"
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}/ban": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Ban a user (admin only)",
+        "operationId": "ban",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BanUserRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "User banned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminUserDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Cannot ban self or last admin"
+          },
+          "404": {
+            "description": "User not found"
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}/password": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Set a user's password (admin only)",
+        "operationId": "set_password",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetUserPasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Password updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid password"
+          },
+          "404": {
+            "description": "User not found"
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}/role": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Set user role (admin only)",
+        "operationId": "set_role",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetRoleRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Role updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminUserDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Cannot demote last admin"
+          },
+          "404": {
+            "description": "User not found"
+          }
+        }
+      }
+    },
+    "/api/admin/users/{id}/unban": {
+      "post": {
+        "tags": [
+          "admin"
+        ],
+        "summary": "Unban a user (admin only)",
+        "operationId": "unban",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "User ID",
+            "required": true,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "User unbanned",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AdminUserDto"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "User not found"
+          }
+        }
+      }
+    },
+    "/api/app-passwords": {
+      "get": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "List app passwords for current user",
+        "operationId": "index",
+        "responses": {
+          "200": {
+            "description": "App passwords",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppPasswordListResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "Create a new app password",
+        "operationId": "store",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateAppPasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "App password created (plaintext token shown once)",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateAppPasswordResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid name"
+          }
+        }
+      }
+    },
+    "/api/app-passwords/{id}": {
+      "delete": {
+        "tags": [
+          "app-passwords"
+        ],
+        "summary": "Revoke an app password",
+        "operationId": "destroy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "App password UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "App password deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "App password not found"
+          }
+        }
+      }
+    },
+    "/api/auth/change-password": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Change current user's password",
+        "operationId": "change_password",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ChangePasswordRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Password updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input or wrong current password"
+          }
+        }
+      }
+    },
+    "/api/auth/profile": {
+      "patch": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Update current user's display name",
+        "operationId": "update_profile",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProfileRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Profile updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSessionResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid name"
+          }
+        }
+      }
+    },
+    "/api/auth/session": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Get current authenticated user",
+        "operationId": "session",
+        "responses": {
+          "200": {
+            "description": "Current session",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSessionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthenticated"
+          }
+        }
+      }
+    },
+    "/api/auth/sessions": {
+      "get": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "List active sessions for current user",
+        "operationId": "list_sessions",
+        "responses": {
+          "200": {
+            "description": "List of active sessions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SessionInfoDto"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke all other sessions for current user",
+        "operationId": "revoke_other_sessions",
+        "responses": {
+          "200": {
+            "description": "Other sessions revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/sessions/{id}": {
+      "delete": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Revoke a specific session",
+        "operationId": "revoke_session",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Session ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Session revoked",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Session not found"
+          }
+        }
+      }
+    },
+    "/api/auth/sign-in": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign in with email and password",
+        "operationId": "sign_in",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SignInRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Signed in",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuthSessionResponse"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Invalid credentials"
+          }
+        }
+      }
+    },
+    "/api/auth/sign-out": {
+      "post": {
+        "tags": [
+          "auth"
+        ],
+        "summary": "Sign out current session",
+        "operationId": "sign_out",
+        "responses": {
+          "200": {
+            "description": "Signed out",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/books/{id}": {
+      "delete": {
+        "tags": [
+          "books"
+        ],
+        "summary": "Delete a book and its files",
+        "operationId": "destroy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Book deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Book not found"
+          }
+        }
+      }
+    },
+    "/api/books/{id}/approve": {
+      "post": {
+        "tags": [
+          "books"
+        ],
+        "summary": "Approve metadata and enqueue book organization",
+        "operationId": "approve",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveBookRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Book approved for organization",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Book not found"
+          }
+        }
+      }
+    },
+    "/api/books/{id}/candidates": {
+      "get": {
+        "tags": [
+          "books"
+        ],
+        "summary": "List metadata candidates for a book",
+        "operationId": "candidates",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata candidates",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CandidatesResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Book not found"
+          }
+        }
+      }
+    },
+    "/api/credentials/{service}": {
+      "get": {
+        "tags": [
+          "credentials"
+        ],
+        "summary": "Check service credentials (kosync or hardcover)",
+        "operationId": "show",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "path",
+            "description": "Service name: kosync or hardcover",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Credential status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialStatusResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unsupported service"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "credentials"
+        ],
+        "summary": "Set or update service credentials",
+        "operationId": "update",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "path",
+            "description": "Service name: kosync or hardcover",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PutCredentialRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Credentials updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialUpdatedResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "409": {
+            "description": "Username already taken"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "credentials"
+        ],
+        "summary": "Delete service credentials",
+        "operationId": "destroy",
+        "parameters": [
+          {
+            "name": "service",
+            "in": "path",
+            "description": "Service name: kosync or hardcover",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Credentials deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CredentialDeletedResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/dashboard": {
+      "get": {
+        "tags": [
+          "dashboard"
+        ],
+        "summary": "Get home dashboard stats, currently reading, and recently added books",
+        "operationId": "show",
+        "responses": {
+          "200": {
+            "description": "Dashboard payload",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/DashboardResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/hardcover/search": {
+      "get": {
+        "tags": [
+          "hardcover"
+        ],
+        "summary": "Search Hardcover books for manual metadata autofill",
+        "operationId": "search",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Search results",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardcoverSearchResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Hardcover not connected or disabled"
+          }
+        }
+      }
+    },
+    "/api/hardcover/status": {
+      "get": {
+        "tags": [
+          "hardcover"
+        ],
+        "summary": "Check whether current user has a Hardcover token configured",
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "Hardcover status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HardcoverStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/hardcover/sync": {
+      "post": {
+        "tags": [
+          "hardcover"
+        ],
+        "summary": "Trigger Hardcover reading-status sync",
+        "operationId": "sync",
+        "responses": {
+          "200": {
+            "description": "Sync queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Hardcover not connected"
+          }
+        }
+      }
+    },
+    "/api/hardcover/sync/log": {
+      "get": {
+        "tags": [
+          "hardcover"
+        ],
+        "summary": "List Hardcover sync log entries for current user",
+        "operationId": "sync_log",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Sync log",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/HardcoverSyncLogDto"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Readiness health check",
+        "operationId": "check",
+        "responses": {
+          "200": {
+            "description": "Health check",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Service degraded",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/health/live": {
+      "get": {
+        "tags": [
+          "health"
+        ],
+        "summary": "Liveness probe",
+        "operationId": "live",
+        "responses": {
+          "200": {
+            "description": "Service is alive",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HealthLiveResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inbox": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "List books awaiting review",
+        "operationId": "index",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Inbox items",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inbox/count": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Count books in inbox/review",
+        "operationId": "count",
+        "responses": {
+          "200": {
+            "description": "Inbox count",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxCountResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inbox/processing": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "List books currently processing in inbox",
+        "operationId": "processing",
+        "responses": {
+          "200": {
+            "description": "Processing stages by book ID",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxProcessingResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/inbox/upload": {
+      "post": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Upload one or more EPUB files to the inbox",
+        "operationId": "upload",
+        "responses": {
+          "200": {
+            "description": "Upload processed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UploadResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "All files invalid or missing"
+          },
+          "413": {
+            "description": "Too many files"
+          }
+        }
+      }
+    },
+    "/api/inbox/{id}": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Get inbox item detail with metadata candidates",
+        "operationId": "show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Inbox item detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InboxDetailResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/inbox/{id}/cover": {
+      "get": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Serve extracted cover image for an inbox book",
+        "operationId": "cover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cover image bytes"
+          },
+          "404": {
+            "description": "Cover not found"
+          }
+        }
+      }
+    },
+    "/api/inbox/{id}/rescan": {
+      "patch": {
+        "tags": [
+          "inbox"
+        ],
+        "summary": "Re-run metadata extraction and lookup for an inbox book",
+        "operationId": "rescan",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Rescan enqueued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/jobs": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "List pending/active/delayed jobs (admin only)",
+        "operationId": "index",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "queue",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Jobs list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobsListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/failed": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "List failed jobs (admin only)",
+        "operationId": "failed",
+        "responses": {
+          "200": {
+            "description": "Failed jobs",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/FailedJobsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/failed/{id}": {
+      "delete": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Forget (delete) a failed job (admin only)",
+        "operationId": "forget_failed",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Failed job ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Failed job deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Failed job not found"
+          }
+        }
+      }
+    },
+    "/api/jobs/queues/{name}/clear": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Clear pending and failed jobs on a queue (admin only)",
+        "operationId": "clear",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Queue name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Queue cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown queue"
+          }
+        }
+      }
+    },
+    "/api/jobs/queues/{name}/pause": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Pause a queue (admin only)",
+        "operationId": "pause",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Queue name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Queue paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown queue"
+          }
+        }
+      }
+    },
+    "/api/jobs/queues/{name}/resume": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Resume a paused queue (admin only)",
+        "operationId": "resume",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Queue name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Queue resumed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Unknown queue"
+          }
+        }
+      }
+    },
+    "/api/jobs/status": {
+      "get": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Queue depths and failed counts (admin only)",
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "Queue counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/JobsStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/jobs/{id}/retry": {
+      "post": {
+        "tags": [
+          "jobs"
+        ],
+        "summary": "Retry a failed job (admin only)",
+        "operationId": "retry",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Failed job ID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Job requeued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Failed job not found"
+          }
+        }
+      }
+    },
+    "/api/library": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List organized books with FTS/trigram search and facets",
+        "operationId": "index",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "author",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "genre",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "language",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "series",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "uploaderId",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "uploader",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Library page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/facets": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get distinct filter facets for organized library",
+        "operationId": "facets",
+        "responses": {
+          "200": {
+            "description": "Filter facets",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryFacetsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/sync": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "List organized books for device sync (paginated)",
+        "operationId": "sync",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Organized books batch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibrarySyncResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/library/{id}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get organized book detail",
+        "operationId": "show",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Book detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Book not found"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Update book metadata",
+        "operationId": "update",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateBookMetadataRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Book updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/BookDto"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "409": {
+            "description": "Series index conflict"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/apply-metadata": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Apply selected metadata fields and reorganize",
+        "operationId": "apply_metadata",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ApproveBookRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Metadata applied",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/cover": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Serve organized book cover image",
+        "operationId": "cover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Cover image"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/download/{fileId}": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Download an organized book file",
+        "operationId": "download",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "fileId",
+            "in": "path",
+            "description": "Book file UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "EPUB file stream"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/progress": {
+      "get": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Get per-device reading progress for a book",
+        "operationId": "progress",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reading progress",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryProgressResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/reading-status": {
+      "delete": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Clear manual reading status override",
+        "operationId": "clear_reading_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Override cleared",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Book not found"
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Set manual reading status override",
+        "operationId": "set_reading_status",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ReadingStatusOverrideRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Reading status updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid status"
+          },
+          "404": {
+            "description": "Book not found"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/refetch": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Re-fetch external metadata candidates",
+        "operationId": "refetch",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Metadata fetch queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/library/{id}/reorganize": {
+      "post": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Re-embed metadata and reorganize book files",
+        "operationId": "reorganize",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Organize queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/reading-status/counts": {
+      "get": {
+        "tags": [
+          "reading-status"
+        ],
+        "summary": "Get per-shelf reading counts for current user",
+        "operationId": "counts",
+        "responses": {
+          "200": {
+            "description": "Reading status counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadingStatusCountsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/reading-status/{status}": {
+      "get": {
+        "tags": [
+          "reading-status"
+        ],
+        "summary": "List organized books by effective reading status",
+        "operationId": "by_status",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "path",
+            "description": "reading, finished, unread, or paused",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "sort",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "order",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Filtered reading shelf",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReadingStatusListResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid status"
+          }
+        }
+      }
+    },
+    "/api/search/suggest": {
+      "get": {
+        "tags": [
+          "search"
+        ],
+        "summary": "Quick search suggestions for command palette",
+        "operationId": "suggest",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Search suggestions",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchSuggestResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/series": {
+      "get": {
+        "tags": [
+          "series"
+        ],
+        "summary": "List series in the organized library",
+        "operationId": "index",
+        "parameters": [
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Series list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeriesListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/series/{name}": {
+      "get": {
+        "tags": [
+          "series"
+        ],
+        "summary": "Get books in a series ordered by series_index",
+        "operationId": "show",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "Series name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Series detail",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SeriesDetailResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Series not found"
+          }
+        }
+      }
+    },
+    "/api/settings": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Get application settings",
+        "operationId": "show",
+        "responses": {
+          "200": {
+            "description": "Current settings",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "Update persistent application settings (admin only)",
+        "operationId": "update",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/PatchSettingsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Settings updated",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/PatchSettingsResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "No valid settings provided"
+          },
+          "403": {
+            "description": "Admin required"
+          }
+        }
+      }
+    },
+    "/api/settings/status": {
+      "get": {
+        "tags": [
+          "settings"
+        ],
+        "summary": "System diagnostics and health status",
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "System status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/setup": {
+      "get": {
+        "tags": [
+          "setup"
+        ],
+        "summary": "Check if first-run setup is required",
+        "operationId": "status",
+        "responses": {
+          "200": {
+            "description": "Setup status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupStatusResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [
+          "setup"
+        ],
+        "summary": "Create the initial admin account",
+        "operationId": "store",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetupRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "Initial admin created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SetupUserDto"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid input"
+          },
+          "409": {
+            "description": "Setup already completed"
+          }
+        }
+      }
+    },
+    "/api/stats": {
+      "get": {
+        "tags": [
+          "stats"
+        ],
+        "summary": "Get reading analytics for current user (cached 60s)",
+        "operationId": "show",
+        "parameters": [
+          {
+            "name": "year",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int32"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Reading analytics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/StatsResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "AdminSettingsSnapshotDto": {
+        "type": "object",
+        "required": [
+          "libraryPath",
+          "inboxPath",
+          "hardcoverMetadataEnabled",
+          "hardcoverSyncEnabled"
+        ],
+        "properties": {
+          "hardcoverMetadataEnabled": {
+            "type": "boolean"
+          },
+          "hardcoverSyncEnabled": {
+            "type": "boolean"
+          },
+          "inboxPath": {
+            "type": "string"
+          },
+          "libraryPath": {
+            "type": "string"
+          }
+        }
+      },
+      "AdminUserDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "email",
+          "role",
+          "banned",
+          "createdAt"
+        ],
+        "properties": {
+          "banned": {
+            "type": "boolean"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "AppPasswordDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "prefix",
+          "enabled",
+          "createdAt"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "enabled": {
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastUsedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "prefix": {
+            "type": "string"
+          }
+        }
+      },
+      "AppPasswordListResponse": {
+        "type": "object",
+        "required": [
+          "keys"
+        ],
+        "properties": {
+          "keys": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AppPasswordDto"
+            }
+          }
+        }
+      },
+      "ApproveBookRequest": {
+        "type": "object",
+        "required": [
+          "fields"
+        ],
+        "properties": {
+          "fields": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ApprovedFieldValue"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "ApprovedFieldValue": {
+        "type": "object",
+        "required": [
+          "source",
+          "value"
+        ],
+        "properties": {
+          "source": {
+            "type": "string"
+          },
+          "value": {}
+        }
+      },
+      "AuthSessionResponse": {
+        "type": "object",
+        "required": [
+          "user",
+          "sessionTag"
+        ],
+        "properties": {
+          "sessionTag": {
+            "type": "string"
+          },
+          "user": {
+            "$ref": "#/components/schemas/AuthUserDto"
+          }
+        }
+      },
+      "AuthUserDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "email",
+          "role",
+          "banned"
+        ],
+        "properties": {
+          "banned": {
+            "type": "boolean"
+          },
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "AuthorCountDto": {
+        "type": "object",
+        "required": [
+          "author",
+          "count"
+        ],
+        "properties": {
+          "author": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "BanUserRequest": {
+        "type": "object",
+        "properties": {
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "BookDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "genres",
+          "tags",
+          "createdBy",
+          "files",
+          "createdAt",
+          "updatedAt"
+        ],
+        "properties": {
+          "approvedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "createdBy": {
+            "type": "string"
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "files": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BookFileDto"
+            }
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "hardcoverBookId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "hardcoverEditionId": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "id": {
+            "type": "string"
+          },
+          "isbn10": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isbn13": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pageCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "publishedYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "publisher": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "series": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seriesIndex": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "status": {
+            "type": "string"
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "uploader": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/UploaderDto"
+              }
+            ]
+          }
+        }
+      },
+      "BookFileDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "bookId",
+          "format",
+          "originalName",
+          "fileSize",
+          "createdAt"
+        ],
+        "properties": {
+          "bookId": {
+            "type": "string"
+          },
+          "checksum": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "contentHash": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "fileSize": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "format": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "originalName": {
+            "type": "string"
+          }
+        }
+      },
+      "BooksFinishedDto": {
+        "type": "object",
+        "required": [
+          "allTime",
+          "thisYear",
+          "thisMonth"
+        ],
+        "properties": {
+          "allTime": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "thisMonth": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "thisYear": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "CandidateDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "bookId",
+          "source",
+          "normalized",
+          "confidence",
+          "selectedFields"
+        ],
+        "properties": {
+          "bookId": {
+            "type": "string"
+          },
+          "confidence": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "normalized": {},
+          "selectedFields": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "CandidatesResponse": {
+        "type": "object",
+        "required": [
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CandidateDto"
+            }
+          }
+        }
+      },
+      "ChangePasswordRequest": {
+        "type": "object",
+        "required": [
+          "currentPassword",
+          "newPassword"
+        ],
+        "properties": {
+          "currentPassword": {
+            "type": "string"
+          },
+          "newPassword": {
+            "type": "string"
+          },
+          "revokeOtherSessions": {
+            "type": "boolean"
+          }
+        }
+      },
+      "CreateAppPasswordRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateAppPasswordResponse": {
+        "type": "object",
+        "required": [
+          "key",
+          "token"
+        ],
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/AppPasswordDto"
+          },
+          "token": {
+            "type": "string"
+          }
+        }
+      },
+      "CreateUserRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "CredentialDeletedResponse": {
+        "type": "object",
+        "required": [
+          "deleted"
+        ],
+        "properties": {
+          "deleted": {
+            "type": "boolean"
+          }
+        }
+      },
+      "CredentialStatusResponse": {
+        "type": "object",
+        "required": [
+          "configured"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CredentialUpdatedResponse": {
+        "type": "object",
+        "required": [
+          "configured",
+          "username"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "CredentialsStatusMapDto": {
+        "type": "object",
+        "required": [
+          "opds",
+          "kosync",
+          "hardcover"
+        ],
+        "properties": {
+          "hardcover": {
+            "$ref": "#/components/schemas/ServiceCredentialStatusDto"
+          },
+          "kosync": {
+            "$ref": "#/components/schemas/ServiceCredentialStatusDto"
+          },
+          "opds": {
+            "$ref": "#/components/schemas/ServiceCredentialStatusDto"
+          }
+        }
+      },
+      "CurrentlyReadingItemDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "percentage",
+          "device",
+          "lastRead"
+        ],
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "device": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lastRead": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "percentage": {
+            "type": "number",
+            "format": "double"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DashboardResponse": {
+        "type": "object",
+        "required": [
+          "inboxCount",
+          "stats",
+          "currentlyReading",
+          "recentlyAdded",
+          "pipeline"
+        ],
+        "properties": {
+          "currentlyReading": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CurrentlyReadingItemDto"
+            }
+          },
+          "inboxCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "pipeline": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/PipelineQueueCountsDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "recentlyAdded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BookDto"
+            }
+          },
+          "stats": {
+            "$ref": "#/components/schemas/DashboardStatsDto"
+          }
+        }
+      },
+      "DashboardStatsDto": {
+        "type": "object",
+        "required": [
+          "totalBooks",
+          "totalAuthors",
+          "totalFileSize",
+          "processingCount"
+        ],
+        "properties": {
+          "processingCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "topGenre": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "totalAuthors": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalBooks": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalFileSize": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "DaysBucketDto": {
+        "type": "object",
+        "required": [
+          "bucket",
+          "count"
+        ],
+        "properties": {
+          "bucket": {
+            "type": "string"
+          },
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ErrorFileItemDto": {
+        "type": "object",
+        "required": [
+          "filename",
+          "error"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "filename": {
+            "type": "string"
+          }
+        }
+      },
+      "FailedJobDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "queueName",
+          "error",
+          "payload",
+          "failedAt"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "failedAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          },
+          "queueName": {
+            "type": "string"
+          }
+        }
+      },
+      "FailedJobsResponse": {
+        "type": "object",
+        "required": [
+          "jobs",
+          "total"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/FailedJobDto"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "GenreCountDto": {
+        "type": "object",
+        "required": [
+          "genre",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "genre": {
+            "type": "string"
+          }
+        }
+      },
+      "HardcoverSearchHitDto": {
+        "type": "object",
+        "required": [
+          "source",
+          "normalized",
+          "confidence"
+        ],
+        "properties": {
+          "confidence": {
+            "type": "number",
+            "format": "double"
+          },
+          "normalized": {},
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "HardcoverSearchResponse": {
+        "type": "object",
+        "required": [
+          "results"
+        ],
+        "properties": {
+          "results": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HardcoverSearchHitDto"
+            }
+          }
+        }
+      },
+      "HardcoverStatusResponse": {
+        "type": "object",
+        "required": [
+          "connected"
+        ],
+        "properties": {
+          "connected": {
+            "type": "boolean"
+          },
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastSyncAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "HardcoverSyncLogDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "bookId",
+          "bookTitle",
+          "syncedAt"
+        ],
+        "properties": {
+          "bookId": {
+            "type": "string"
+          },
+          "bookTitle": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "progress": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double"
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "syncedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "HealthCheckStatusDto": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latencyMs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "HealthLiveResponse": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "HealthResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "database",
+          "storage"
+        ],
+        "properties": {
+          "database": {
+            "type": "boolean"
+          },
+          "status": {
+            "type": "string"
+          },
+          "storage": {
+            "type": "boolean"
+          }
+        }
+      },
+      "HeatmapDayDto": {
+        "type": "object",
+        "required": [
+          "day",
+          "pages"
+        ],
+        "properties": {
+          "day": {
+            "type": "string"
+          },
+          "pages": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "InboxCountResponse": {
+        "type": "object",
+        "required": [
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "InboxDetailResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BookDto"
+          },
+          {
+            "type": "object",
+            "required": [
+              "candidates"
+            ],
+            "properties": {
+              "candidates": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/CandidateDto"
+                }
+              },
+              "possibleDuplicate": {
+                "oneOf": [
+                  {
+                    "type": "null"
+                  },
+                  {
+                    "$ref": "#/components/schemas/BookDto"
+                  }
+                ]
+              }
+            }
+          }
+        ]
+      },
+      "InboxListResponse": {
+        "type": "object",
+        "required": [
+          "data",
+          "pagination"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BookDto"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/PaginationDto"
+          }
+        }
+      },
+      "InboxProcessingResponse": {
+        "type": "object",
+        "required": [
+          "processing"
+        ],
+        "properties": {
+          "processing": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProcessingStageDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "JobItemDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "queueName",
+          "status",
+          "attempts",
+          "payload",
+          "createdAt"
+        ],
+        "properties": {
+          "attempts": {
+            "type": "integer",
+            "format": "int32"
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "payload": {
+            "type": "string"
+          },
+          "queueName": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "JobsListResponse": {
+        "type": "object",
+        "required": [
+          "jobs",
+          "total",
+          "page",
+          "limit"
+        ],
+        "properties": {
+          "jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/JobItemDto"
+            }
+          },
+          "limit": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "JobsStatusResponse": {
+        "type": "object",
+        "required": [
+          "queues"
+        ],
+        "properties": {
+          "queues": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/QueueCountsDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "LibraryDetailResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BookDto"
+          },
+          {
+            "type": "object",
+            "required": [
+              "progress"
+            ],
+            "properties": {
+              "progress": {
+                "$ref": "#/components/schemas/ProgressAggregateDto"
+              }
+            }
+          }
+        ]
+      },
+      "LibraryFacetsResponse": {
+        "type": "object",
+        "required": [
+          "authors",
+          "genres",
+          "languages",
+          "series",
+          "uploaders"
+        ],
+        "properties": {
+          "authors": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "genres": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "languages": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "series": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "uploaders": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploaderDto"
+            }
+          }
+        }
+      },
+      "LibraryGrowthDto": {
+        "type": "object",
+        "required": [
+          "month",
+          "cumulative"
+        ],
+        "properties": {
+          "cumulative": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "month": {
+            "type": "string"
+          }
+        }
+      },
+      "LibraryListResponse": {
+        "type": "object",
+        "required": [
+          "data",
+          "pagination"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BookDto"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/PaginationDto"
+          }
+        }
+      },
+      "LibraryProgressResponse": {
+        "type": "object",
+        "required": [
+          "bookId",
+          "progress"
+        ],
+        "properties": {
+          "bookId": {
+            "type": "string"
+          },
+          "progress": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ProgressEntryDto"
+            }
+          }
+        }
+      },
+      "LibrarySyncResponse": {
+        "type": "object",
+        "required": [
+          "books"
+        ],
+        "properties": {
+          "books": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BookDto"
+            }
+          },
+          "nextCursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "MonthlyFinishedDto": {
+        "type": "object",
+        "required": [
+          "month",
+          "count"
+        ],
+        "properties": {
+          "count": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "month": {
+            "type": "string"
+          }
+        }
+      },
+      "OkResponse": {
+        "type": "object",
+        "required": [
+          "ok"
+        ],
+        "properties": {
+          "ok": {
+            "type": "boolean"
+          }
+        }
+      },
+      "PagesHeatmapDto": {
+        "type": "object",
+        "required": [
+          "year",
+          "days"
+        ],
+        "properties": {
+          "days": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HeatmapDayDto"
+            }
+          },
+          "year": {
+            "type": "integer",
+            "format": "int32"
+          }
+        }
+      },
+      "PaginationDto": {
+        "type": "object",
+        "required": [
+          "page",
+          "limit",
+          "total",
+          "totalPages"
+        ],
+        "properties": {
+          "limit": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "page": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "totalPages": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "PatchSettingsRequest": {
+        "type": "object",
+        "properties": {
+          "hardcoverMetadataEnabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "hardcoverSyncEnabled": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      },
+      "PatchSettingsResponse": {
+        "type": "object",
+        "required": [
+          "updated"
+        ],
+        "properties": {
+          "updated": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "PipelineQueueCountsDto": {
+        "type": "object",
+        "required": [
+          "waiting",
+          "active",
+          "failed",
+          "delayed"
+        ],
+        "properties": {
+          "active": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "delayed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ProcessingStageDto": {
+        "type": "object",
+        "required": [
+          "stage",
+          "label"
+        ],
+        "properties": {
+          "label": {
+            "type": "string"
+          },
+          "stage": {
+            "type": "string"
+          }
+        }
+      },
+      "ProgressAggregateDto": {
+        "type": "object",
+        "required": [
+          "status",
+          "manuallySet",
+          "externallySet",
+          "percentage"
+        ],
+        "properties": {
+          "externallySet": {
+            "type": "boolean"
+          },
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastDevice": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "lastTimestamp": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "manuallySet": {
+            "type": "boolean"
+          },
+          "pausedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "percentage": {
+            "type": "number",
+            "format": "double"
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ProgressEntryDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "document",
+          "device",
+          "progress",
+          "percentage",
+          "timestamp",
+          "updatedAt"
+        ],
+        "properties": {
+          "device": {
+            "type": "string"
+          },
+          "document": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "percentage": {
+            "type": "number",
+            "format": "double"
+          },
+          "progress": {
+            "type": "string"
+          },
+          "timestamp": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "PutCredentialRequest": {
+        "type": "object",
+        "required": [
+          "username",
+          "password"
+        ],
+        "properties": {
+          "password": {
+            "type": "string"
+          },
+          "username": {
+            "type": "string"
+          }
+        }
+      },
+      "QueueCountsDto": {
+        "type": "object",
+        "required": [
+          "waiting",
+          "active",
+          "failed",
+          "delayed",
+          "isPaused"
+        ],
+        "properties": {
+          "active": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "delayed": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "failed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "isPaused": {
+            "type": "boolean"
+          },
+          "waiting": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "ReadingBookItemDto": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/BookDto"
+          },
+          {
+            "type": "object",
+            "required": [
+              "readingStatus",
+              "percentage"
+            ],
+            "properties": {
+              "device": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "lastReadAt": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "percentage": {
+                "type": "number",
+                "format": "double"
+              },
+              "readingStatus": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "ReadingStatusCountsResponse": {
+        "type": "object",
+        "required": [
+          "reading",
+          "finished",
+          "unread",
+          "paused"
+        ],
+        "properties": {
+          "finished": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "paused": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "reading": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "unread": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "ReadingStatusListResponse": {
+        "type": "object",
+        "required": [
+          "status",
+          "data",
+          "pagination"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReadingBookItemDto"
+            }
+          },
+          "pagination": {
+            "$ref": "#/components/schemas/PaginationDto"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ReadingStatusOverrideRequest": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "finishedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pausedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "startedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ReadingVelocityDayDto": {
+        "type": "object",
+        "required": [
+          "day",
+          "avgPages"
+        ],
+        "properties": {
+          "avgPages": {
+            "type": "number",
+            "format": "double"
+          },
+          "day": {
+            "type": "string"
+          }
+        }
+      },
+      "SearchSuggestResponse": {
+        "type": "object",
+        "required": [
+          "data"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SearchSuggestionDto"
+            }
+          }
+        }
+      },
+      "SearchSuggestionDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "status"
+        ],
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SeriesDetailResponse": {
+        "type": "object",
+        "required": [
+          "series",
+          "name",
+          "books",
+          "total"
+        ],
+        "properties": {
+          "books": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/BookDto"
+            }
+          },
+          "name": {
+            "type": "string"
+          },
+          "series": {
+            "type": "string"
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "SeriesListResponse": {
+        "type": "object",
+        "required": [
+          "data",
+          "total"
+        ],
+        "properties": {
+          "data": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SeriesSummaryDto"
+            }
+          },
+          "total": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "SeriesSummaryDto": {
+        "type": "object",
+        "required": [
+          "name",
+          "bookCount"
+        ],
+        "properties": {
+          "bookCount": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "coverBookId": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "ServiceCredentialStatusDto": {
+        "type": "object",
+        "required": [
+          "configured",
+          "service"
+        ],
+        "properties": {
+          "configured": {
+            "type": "boolean"
+          },
+          "service": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "username": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SessionInfoDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "lastActivity",
+          "createdAt",
+          "expiresAt",
+          "isCurrent"
+        ],
+        "properties": {
+          "createdAt": {
+            "type": "string"
+          },
+          "expiresAt": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "ipAddress": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isCurrent": {
+            "type": "boolean"
+          },
+          "lastActivity": {
+            "type": "string"
+          },
+          "userAgent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SetRoleRequest": {
+        "type": "object",
+        "required": [
+          "role"
+        ],
+        "properties": {
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "SetUserPasswordRequest": {
+        "type": "object",
+        "required": [
+          "newPassword"
+        ],
+        "properties": {
+          "newPassword": {
+            "type": "string"
+          }
+        }
+      },
+      "SettingsResponse": {
+        "type": "object",
+        "required": [
+          "kosyncConfigured",
+          "hardcoverMetadataEnabled",
+          "hardcoverSyncEnabled"
+        ],
+        "properties": {
+          "hardcoverMetadataEnabled": {
+            "type": "boolean"
+          },
+          "hardcoverSyncEnabled": {
+            "type": "boolean"
+          },
+          "inboxPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kosyncConfigured": {
+            "type": "boolean"
+          },
+          "libraryPath": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "SettingsStatusResponse": {
+        "type": "object",
+        "required": [
+          "credentials"
+        ],
+        "properties": {
+          "credentials": {
+            "$ref": "#/components/schemas/CredentialsStatusMapDto"
+          },
+          "failedJobs": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/FailedJobsResponse"
+              }
+            ]
+          },
+          "health": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/SystemHealthDto"
+              }
+            ]
+          },
+          "queues": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "additionalProperties": {
+              "$ref": "#/components/schemas/QueueCountsDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "settings": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "$ref": "#/components/schemas/AdminSettingsSnapshotDto"
+              }
+            ]
+          }
+        }
+      },
+      "SetupRequest": {
+        "type": "object",
+        "required": [
+          "name",
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "SetupStatusResponse": {
+        "type": "object",
+        "required": [
+          "required"
+        ],
+        "properties": {
+          "required": {
+            "type": "boolean"
+          }
+        }
+      },
+      "SetupUserDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "name",
+          "email",
+          "role"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "SignInRequest": {
+        "type": "object",
+        "required": [
+          "email",
+          "password"
+        ],
+        "properties": {
+          "email": {
+            "type": "string"
+          },
+          "password": {
+            "type": "string"
+          }
+        }
+      },
+      "SkippedFileItemDto": {
+        "type": "object",
+        "required": [
+          "filename",
+          "reason"
+        ],
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          }
+        }
+      },
+      "StatsResponse": {
+        "type": "object",
+        "required": [
+          "booksFinished",
+          "genreDistribution",
+          "streak",
+          "avgDaysToFinish",
+          "pagesHeatmap",
+          "finishedPerMonth",
+          "readingVelocity",
+          "topAuthors",
+          "daysToFinishBuckets",
+          "libraryGrowth"
+        ],
+        "properties": {
+          "avgDaysToFinish": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "booksFinished": {
+            "$ref": "#/components/schemas/BooksFinishedDto"
+          },
+          "daysToFinishBuckets": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DaysBucketDto"
+            }
+          },
+          "finishedPerMonth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MonthlyFinishedDto"
+            }
+          },
+          "genreDistribution": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GenreCountDto"
+            }
+          },
+          "libraryGrowth": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/LibraryGrowthDto"
+            }
+          },
+          "pagesHeatmap": {
+            "$ref": "#/components/schemas/PagesHeatmapDto"
+          },
+          "readingVelocity": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReadingVelocityDayDto"
+            }
+          },
+          "streak": {
+            "$ref": "#/components/schemas/StreakDto"
+          },
+          "topAuthors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/AuthorCountDto"
+            }
+          }
+        }
+      },
+      "StreakDto": {
+        "type": "object",
+        "required": [
+          "current",
+          "longest"
+        ],
+        "properties": {
+          "current": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "longest": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "SystemHealthDto": {
+        "type": "object",
+        "required": [
+          "status",
+          "checks"
+        ],
+        "properties": {
+          "checks": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/HealthCheckStatusDto"
+            },
+            "propertyNames": {
+              "type": "string"
+            }
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateBookMetadataRequest": {
+        "type": "object",
+        "properties": {
+          "author": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "coverUrl": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "genres": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "isbn10": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "isbn13": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "language": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pageCount": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "publishedYear": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int32"
+          },
+          "publisher": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "series": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "seriesIndex": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "float"
+          },
+          "tags": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UpdateProfileRequest": {
+        "type": "object",
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        }
+      },
+      "UpdateUserRequest": {
+        "type": "object",
+        "properties": {
+          "email": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "UploadResponse": {
+        "type": "object",
+        "required": [
+          "uploaded",
+          "skipped",
+          "errors"
+        ],
+        "properties": {
+          "errors": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ErrorFileItemDto"
+            }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SkippedFileItemDto"
+            }
+          },
+          "uploaded": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/UploadedFileItemDto"
+            }
+          }
+        }
+      },
+      "UploadedFileItemDto": {
+        "type": "object",
+        "required": [
+          "filename",
+          "size"
+        ],
+        "properties": {
+          "filename": {
+            "type": "string"
+          },
+          "size": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          }
+        }
+      },
+      "UploaderDto": {
+        "type": "object",
+        "required": [
+          "id",
+          "label"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "tags": [
+    {
+      "name": "health",
+      "description": "Health and liveness probes"
+    },
+    {
+      "name": "setup",
+      "description": "First-run installation bootstrap"
+    },
+    {
+      "name": "auth",
+      "description": "Session authentication and account management"
+    },
+    {
+      "name": "admin",
+      "description": "Admin user management"
+    },
+    {
+      "name": "app-passwords",
+      "description": "App password credentials"
+    },
+    {
+      "name": "credentials",
+      "description": "External service credentials"
+    },
+    {
+      "name": "settings",
+      "description": "Application settings and diagnostics"
+    },
+    {
+      "name": "dashboard",
+      "description": "Home dashboard"
+    },
+    {
+      "name": "inbox",
+      "description": "Book upload and metadata review inbox"
+    },
+    {
+      "name": "books",
+      "description": "Book approval and deletion"
+    },
+    {
+      "name": "library",
+      "description": "Organized book library"
+    },
+    {
+      "name": "series",
+      "description": "Book series"
+    },
+    {
+      "name": "search",
+      "description": "Quick search"
+    },
+    {
+      "name": "reading-status",
+      "description": "Reading shelves"
+    },
+    {
+      "name": "hardcover",
+      "description": "Hardcover metadata and sync"
+    },
+    {
+      "name": "stats",
+      "description": "Reading analytics"
+    },
+    {
+      "name": "jobs",
+      "description": "Queue and failed-job management"
+    }
+  ]
+}

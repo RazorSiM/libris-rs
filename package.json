@@ -1,0 +1,14 @@
+{
+  "name": "libris-rs",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "openapi:export": "cd services/api && cargo run --bin api -- openapi-export",
+    "codegen:client": "pnpm --filter @libris/api-client generate"
+  },
+  "engines": {
+    "node": ">=26.0.0",
+    "pnpm": ">=11.0.0"
+  }
+}

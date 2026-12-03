@@ -1,0 +1,29 @@
+# Rust build artifacts
+target
+services/api/target
+
+# Node / frontend build artifacts
+node_modules
+**/node_modules
+dist
+**/dist
+*.tsbuildinfo
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# IDE / local tooling / VCS
+.git
+.gitignore
+.devenv
+.vscode
+.claude
+.agents
+
+# Local runtime & non-runtime docs/scripts
+tmp
+*.log
+docs
+scripts

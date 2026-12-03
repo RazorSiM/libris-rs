@@ -1,0 +1,140 @@
+# =============================================================================
+# Libris (Pure Rust) — Production Docker Compose Example
+# =============================================================================
+# Single unified container image serving both the Rust API (+ SSE) and the
+# Vue 3 SPA on port 3000, with PostgreSQL 17 as the only external dependency.
+#
+# Quick start:
+#   1. Copy this file to docker-compose.yml (and optionally create a .env file).
+#   2. Generate APP_KEY:
+#        docker run --rm ghcr.io/razgraf/libris-rs:latest key-generate
+#   3. Set APP_KEY and DB_PASSWORD in .env.
+#   4. Ensure host ./data/inbox and ./data/library directories are writable by
+#      UID 1000 (the container's `libris` user).
+#   5. Start the stack:
+#        docker compose up -d
+#
+# Reverse proxy note (Caddy / Nginx / Traefik):
+#   Route all traffic (`/`, `/api`, `/api/events`, `/opds`, `/kosync`,
+#   `/config.json`) to `api:3000`.
+#   - Enable HTTP/2 at the reverse proxy (browsers limit HTTP/1.1 to 6 SSE
+#     connections per origin).
+#   - Disable response buffering for `/api/events` (e.g. `proxy_buffering off`
+#     in Nginx or `flush_interval -1` in Caddy).
+#   - Set APP_URL=https://your-domain and TRUST_PROXY_HEADERS=true (or
+#     TRUSTED_PROXIES=172.16.0.0/12).
+# =============================================================================
+
+x-libris-common: &libris-common
+  image: ${LIBRIS_IMAGE:-ghcr.io/razgraf/libris-rs:latest}
+  # build: .
+  restart: unless-stopped
+  environment: &libris-env
+    APP_NAME: ${APP_NAME:-Libris}
+    APP_ENV: production
+    APP_DEBUG: "false"
+    APP_URL: ${APP_URL:-http://localhost:3000}
+    APP_HOST: 0.0.0.0
+    APP_PORT: 3000
+    APP_KEY: ${APP_KEY:?Set APP_KEY (generate with: docker run --rm ghcr.io/razgraf/libris-rs:latest key-generate)}
+    TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
+    TRUSTED_PROXIES: ${TRUSTED_PROXIES:-}
+
+    DATABASE_URL: postgres://${DB_USERNAME:-libris}:${DB_PASSWORD:?Set DB_PASSWORD}@postgres:5432/${DB_DATABASE:-libris}
+    DB_MAX_CONNECTIONS: ${DB_MAX_CONNECTIONS:-10}
+
+    LIBRIS_PUBLIC_PATH: /app/public
+    LIBRIS_INBOX_PATH: /data/inbox
+    LIBRIS_LIBRARY_PATH: /data/library
+    LIBRIS_COVER_FETCH_ALLOWLIST: ${LIBRIS_COVER_FETCH_ALLOWLIST:-}
+    LIBRIS_DOCS_URL: ${LIBRIS_DOCS_URL:-https://docs.libris.raz.wtf}
+
+    # Optional runtime memory/concurrency tuning:
+    # TOKIO_WORKER_THREADS: 2
+    # MIMALLOC_PURGE_DELAY: 100
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-libris}
+      POSTGRES_USER: ${DB_USERNAME:-libris}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?Set DB_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  api:
+    <<: *libris-common
+    environment:
+      <<: *libris-env
+      LIBRIS_AUTO_MIGRATE: "true"
+    ports:
+      - "${APP_PORT:-3000}:3000"
+    volumes:
+      - ${LIBRIS_INBOX_HOST_PATH:-./data/inbox}:/data/inbox
+      - ${LIBRIS_LIBRARY_HOST_PATH:-./data/library}:/data/library
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  worker:
+    <<: *libris-common
+    command:
+      [
+        "worker",
+        "--queues",
+        "book-detected,book-parse-file,book-fetch-metadata,book-organize,hardcover-sync,db-maintenance,default",
+      ]
+    environment:
+      <<: *libris-env
+      LIBRIS_AUTO_MIGRATE: "false"
+    volumes:
+      - ${LIBRIS_INBOX_HOST_PATH:-./data/inbox}:/data/inbox
+      - ${LIBRIS_LIBRARY_HOST_PATH:-./data/library}:/data/library
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  watcher:
+    <<: *libris-common
+    command: ["inbox-watch"]
+    environment:
+      <<: *libris-env
+      LIBRIS_AUTO_MIGRATE: "false"
+    volumes:
+      - ${LIBRIS_INBOX_HOST_PATH:-./data/inbox}:/data/inbox
+      - ${LIBRIS_LIBRARY_HOST_PATH:-./data/library}:/data/library
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+  scheduler:
+    <<: *libris-common
+    command: ["scheduler"]
+    environment:
+      <<: *libris-env
+      LIBRIS_AUTO_MIGRATE: "false"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    healthcheck:
+      disable: true
+
+volumes:
+  postgres_data:

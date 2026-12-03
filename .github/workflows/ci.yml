@@ -1,0 +1,109 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_DB: libris
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d libris"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
+    env:
+      APP_ENV: testing
+      APP_KEY: base64:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+      DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/libris
+      LIBRIS_INBOX_PATH: /tmp/libris-ci-inbox
+      LIBRIS_LIBRARY_PATH: /tmp/libris-ci-library
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.99"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: services/api -> target
+
+      - name: Check formatting and clippy
+        working-directory: services/api
+        run: |
+          cargo fmt --check
+          cargo clippy --all-targets -- -D warnings
+
+      - name: Run backend tests
+        working-directory: services/api
+        run: |
+          mkdir -p /tmp/libris-ci-inbox /tmp/libris-ci-library
+          cargo test
+
+      - name: Verify OpenAPI schema is up to date
+        working-directory: services/api
+        run: |
+          cargo run --bin api -- openapi-export
+          git diff --exit-code openapi.json
+
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12.9.0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Generate API client, typecheck, and test
+        run: |
+          pnpm codegen:client
+          pnpm --filter @libris/api-client typecheck
+          pnpm --filter @libris/web typecheck
+          pnpm --filter @libris/web test
+
+      - name: Build Vue SPA
+        run: pnpm --filter @libris/web build
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: [rust, web]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Verify unified Docker image builds
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
