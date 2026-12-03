@@ -90,6 +90,38 @@ pub async fn reconcile_uncertain_commit(pool: &PgPool, book_uuid: Uuid, file_id:
         return;
     }
 
+    let Ok(mut tx) = pool.begin().await else {
+        tracing::warn!(
+            book_id = %book_uuid,
+            "Preserving published files after uncertain commit because reconciliation transaction failed to start"
+        );
+        return;
+    };
+
+    if let Err(err) = sqlx::query("SET LOCAL lock_timeout = '5s'").execute(&mut *tx).await {
+        tracing::warn!(
+            book_id = %book_uuid,
+            error = %err,
+            "Preserving published files after uncertain commit because lock_timeout failed"
+        );
+        return;
+    }
+
+    // Serialize with the original transaction's per-book advisory lock so any
+    // in-flight commit or rollback finishes before we take our Read Committed snapshot.
+    if let Err(err) = sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_uuid.to_string())
+        .execute(&mut *tx)
+        .await
+    {
+        tracing::warn!(
+            book_id = %book_uuid,
+            error = %err,
+            "Preserving published files after uncertain commit because advisory lock failed"
+        );
+        return;
+    }
+
     let row = sqlx::query(
         "SELECT
             (SELECT storage_path FROM book_files WHERE id = $1 LIMIT 1) AS storage_path,
@@ -97,7 +129,7 @@ pub async fn reconcile_uncertain_commit(pool: &PgPool, book_uuid: Uuid, file_id:
     )
     .bind(file_id)
     .bind(book_uuid)
-    .fetch_one(pool)
+    .fetch_one(&mut *tx)
     .await;
 
     let Ok(row) = row else {
@@ -110,6 +142,7 @@ pub async fn reconcile_uncertain_commit(pool: &PgPool, book_uuid: Uuid, file_id:
 
     let db_storage: Option<String> = row.try_get("storage_path").ok().flatten();
     let db_cover: Option<String> = row.try_get("cover_path").ok().flatten();
+    let _ = tx.rollback().await;
 
     let to_remove: Vec<PathBuf> = published_paths
         .iter()
@@ -350,7 +383,7 @@ impl BookOrganizeJob {
                 return Ok(());
             }
 
-            let current_book = sqlx::query("SELECT updated_at, cover_path FROM books WHERE id = $1 LIMIT 1")
+            let current_book = sqlx::query("SELECT updated_at, cover_path FROM books WHERE id = $1 LIMIT 1 FOR UPDATE")
                 .bind(book_uuid)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -361,7 +394,7 @@ impl BookOrganizeJob {
             let current_updated_at: DateTime<Utc> = current_book.try_get("updated_at")?;
             let current_cover_path: Option<String> = current_book.try_get("cover_path")?;
 
-            let current_file = sqlx::query("SELECT storage_path FROM book_files WHERE id = $1 LIMIT 1")
+            let current_file = sqlx::query("SELECT storage_path FROM book_files WHERE id = $1 LIMIT 1 FOR UPDATE")
                 .bind(file_id)
                 .fetch_optional(&mut *tx)
                 .await?;
@@ -462,28 +495,48 @@ impl BookOrganizeJob {
 
             let dest_epub_str = dest_epub.to_string_lossy().to_string();
 
-            sqlx::query(
+            let file_res = sqlx::query(
                 "UPDATE book_files
                  SET storage_path = $1, inbox_path = NULL, content_hash = $2, file_size = $3, updated_at = now()
-                 WHERE id = $4",
+                 WHERE id = $4 AND book_id = $5 AND storage_path IS NOT DISTINCT FROM $6",
             )
             .bind(&dest_epub_str)
             .bind(&content_hash)
             .bind(file_size)
             .bind(file_id)
+            .bind(book_uuid)
+            .bind(&snapshot_storage_path)
             .execute(&mut *tx)
             .await?;
 
-            sqlx::query(
+            let book_res = sqlx::query(
                 "UPDATE books
                  SET status = 'organized', cover_path = COALESCE($1, cover_path),
                      approved_at = COALESCE(approved_at, now()), updated_at = now()
-                 WHERE id = $2",
+                 WHERE id = $2 AND updated_at = $3 AND cover_path IS NOT DISTINCT FROM $4",
             )
             .bind(&final_cover_path)
             .bind(book_uuid)
+            .bind(snapshot_updated_at)
+            .bind(&snapshot_cover_path)
             .execute(&mut *tx)
             .await?;
+
+            if file_res.rows_affected() != 1 || book_res.rows_affected() != 1 {
+                tx.rollback().await?;
+                drop(rollback_guard);
+                let still_exists: Option<Uuid> = sqlx::query_scalar("SELECT id FROM books WHERE id = $1 LIMIT 1")
+                    .bind(book_uuid)
+                    .fetch_optional(&ctx.pool)
+                    .await?;
+                if still_exists.is_none() {
+                    return Ok(());
+                }
+                if attempt + 1 == MAX_ORGANIZE_ATTEMPTS {
+                    return Err(AppError::msg("Book changed concurrently during organize"));
+                }
+                continue;
+            }
 
             // Phase 3: Commit with uncertain-outcome reconciliation.
             let published_paths = rollback_guard.take_for_commit();

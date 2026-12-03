@@ -5,9 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use app::jobs::BookDetectedJob;
-use app::jobs::BookOrganizeJob;
-use app::queue::scheduler;
+use app::jobs::{BookDetectedJob, BookOrganizeJob, BookParseFileJob};
+use app::queue::scheduler::{self, SchedulerState};
 use app::queue::worker::Worker;
 use app::queue::{JobContext, JobLease};
 use app::watcher::inbox_watch::InboxReconciler;
@@ -819,4 +818,203 @@ async fn watcher_retries_replacement_epub_when_dedup_key_held_by_in_flight_job(p
         .await
         .unwrap();
     assert_eq!(book_files_after, 1, "replacement EPUB must be ingested");
+}
+
+fn minimal_test_epub_with_cover(title: &str, author: &str, cover_bytes: &[u8]) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default();
+
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+
+        zip.start_file("META-INF/container.xml", deflated).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/cover.jpg", deflated).unwrap();
+        zip.write_all(cover_bytes).unwrap();
+
+        zip.start_file("OEBPS/content.opf", deflated).unwrap();
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/dc/elements/1.1/" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
+    <dc:language>en</dc:language>
+    <meta name="cover" content="cover-image"/>
+  </metadata>
+  <manifest>
+    <item id="cover-image" href="cover.jpg" media-type="image/jpeg"/>
+  </manifest>
+  <spine/>
+</package>"#
+        );
+        zip.write_all(opf.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[sqlx::test]
+async fn stale_lease_parse_job_does_not_overwrite_current_cover(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    let covers_dir = app.inbox_dir.join(".covers");
+    std::fs::create_dir_all(&covers_dir).expect("create .covers");
+    let book_id = Uuid::new_v4();
+    let existing_cover = covers_dir.join(format!("{book_id}.jpg"));
+    std::fs::write(&existing_cover, b"current-cover").expect("write current cover");
+
+    let epub_path = app.inbox_dir.join("parse-cover-race.epub");
+    std::fs::write(
+        &epub_path,
+        minimal_test_epub_with_cover("Cover Race", "Author", b"stale-embedded-cover"),
+    )
+    .expect("write epub");
+
+    sqlx::query("INSERT INTO books (id, status, cover_path, created_by) VALUES ($1, 'inbox', $2, $3)")
+        .bind(book_id)
+        .bind(existing_cover.to_string_lossy().to_string())
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .expect("insert book");
+    sqlx::query(
+        "INSERT INTO book_files (book_id, format, original_name, inbox_path, file_size)
+         VALUES ($1, 'epub', 'parse-cover-race.epub', $2, 100)",
+    )
+    .bind(book_id)
+    .bind(epub_path.to_string_lossy().to_string())
+    .execute(&app.pool)
+    .await
+    .expect("insert book_file");
+
+    let job_id = app
+        .state
+        .queue
+        .enqueue(
+            "book-parse-file",
+            "book_parse_file",
+            json!({
+                "book_id": book_id.to_string(),
+                "file_path": epub_path.to_string_lossy().to_string(),
+                "user_id": admin.id
+            }),
+            None,
+            3,
+        )
+        .await
+        .expect("enqueue")
+        .expect("job_id");
+
+    let worker = Worker::new(JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    });
+    let claimed = worker
+        .claim_next(&["book-parse-file".to_owned()])
+        .await
+        .expect("claim")
+        .expect("job");
+    let lease_a = claimed.lease_token.expect("lease_a");
+
+    // Another worker takes lease_b before stale worker finalizes.
+    sqlx::query("UPDATE jobs SET lease_token = $1 WHERE id = $2")
+        .bind(Uuid::new_v4())
+        .bind(job_id)
+        .execute(&app.pool)
+        .await
+        .expect("overwrite lease");
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let stale_ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: Some(JobLease {
+            job_id,
+            lease_token: lease_a,
+            lost: rx,
+        }),
+    };
+
+    BookParseFileJob {
+        book_id: book_id.to_string(),
+        file_path: epub_path.to_string_lossy().to_string(),
+        user_id: Some(admin.id),
+    }
+    .handle(&stale_ctx)
+    .await
+    .expect("stale parse job exits cleanly");
+
+    assert_eq!(
+        std::fs::read(&existing_cover).expect("read existing cover"),
+        b"current-cover",
+        "stale parse job must never overwrite current cover"
+    );
+    let db_cover: Option<String> = sqlx::query_scalar("SELECT cover_path FROM books WHERE id = $1")
+        .bind(book_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("query cover_path");
+    assert_eq!(db_cover.as_deref(), Some(existing_cover.to_string_lossy().as_ref()));
+
+    let leftover_tmps: Vec<_> = std::fs::read_dir(&covers_dir)
+        .expect("read .covers")
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+        .collect();
+    assert!(leftover_tmps.is_empty(), "stale attempt temp files must be cleaned up");
+}
+
+#[sqlx::test]
+async fn scheduler_retains_daily_catch_up_until_pass_succeeds(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 8, 15, 0).unwrap();
+
+    // Build a closed pool to simulate a transient startup DB failure.
+    let closed_pool = app.pool.clone();
+    let mut state = SchedulerState::new();
+    assert!(state.catch_up_pending());
+
+    // Simulate a separate closed pool using connect_lazy to an unused port.
+    let dead_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://postgres@127.0.0.1:1/libris")
+        .expect("lazy dead pool");
+    let first_err = state.step(&dead_pool, &app.state.queue, now).await;
+    assert!(first_err.is_err());
+    assert!(
+        state.catch_up_pending(),
+        "failed startup pass must retain 24h catch-up window"
+    );
+
+    let executed = state
+        .step(&closed_pool, &app.state.queue, now)
+        .await
+        .expect("subsequent pass succeeds");
+    assert!(executed >= 4, "daily catch-up tasks must run once DB recovers");
+    assert!(!state.catch_up_pending());
+
+    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM scheduled_runs WHERE task = 'hardcover_sync'")
+        .fetch_one(&app.pool)
+        .await
+        .expect("count hardcover_sync runs");
+    assert_eq!(runs, 1);
 }

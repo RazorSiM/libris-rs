@@ -109,6 +109,9 @@ async fn execute_task_tx(tx: &mut Transaction<'_, Postgres>, task: &str) -> AppR
             sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
                 .execute(&mut **tx)
                 .await?;
+            sqlx::query("DELETE FROM upload_registry WHERE created_at < now() - interval '1 hour'")
+                .execute(&mut **tx)
+                .await?;
         }
         _ => {}
     }
@@ -151,16 +154,45 @@ pub async fn tick_window(
     Ok(executed)
 }
 
+pub struct SchedulerState {
+    catch_up_pending: bool,
+}
+
+impl Default for SchedulerState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SchedulerState {
+    pub fn new() -> Self {
+        Self { catch_up_pending: true }
+    }
+
+    pub fn catch_up_pending(&self) -> bool {
+        self.catch_up_pending
+    }
+
+    pub async fn step(&mut self, pool: &PgPool, queue: &QueueClient, now: DateTime<Utc>) -> AppResult<usize> {
+        let executed = tick_window(pool, queue, now, self.catch_up_pending).await?;
+        self.catch_up_pending = false;
+        Ok(executed)
+    }
+}
+
 pub async fn run(pool: PgPool, queue: QueueClient, mut shutdown: tokio::sync::watch::Receiver<bool>) -> AppResult<()> {
     tracing::info!("Starting Libris UTC scheduler");
+    let mut state = SchedulerState::new();
     if !*shutdown.borrow()
-        && let Err(err) = tick_window(&pool, &queue, Utc::now(), true).await
+        && let Err(err) = state.step(&pool, &queue, Utc::now()).await
     {
-        tracing::warn!(error = %err, "Scheduler startup catch-up failed");
+        tracing::warn!(error = %err, "Scheduler startup catch-up failed; retaining 24h catch-up window");
     }
 
     let mut interval = tokio::time::interval(Duration::from_secs(30));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Skip immediate t=0 tick since startup already ran above.
+    interval.tick().await;
 
     loop {
         if *shutdown.borrow() {
@@ -173,7 +205,7 @@ pub async fn run(pool: PgPool, queue: QueueClient, mut shutdown: tokio::sync::wa
                 break;
             }
             _ = interval.tick() => {
-                if let Err(err) = tick_window(&pool, &queue, Utc::now(), false).await {
+                if let Err(err) = state.step(&pool, &queue, Utc::now()).await {
                     tracing::warn!(error = %err, "Scheduler tick failed");
                 }
             }

@@ -25,6 +25,10 @@ pub struct CleanupStaleInboxJob;
 
 impl CleanupStaleInboxJob {
     pub async fn handle(self, ctx: &JobContext) -> AppResult<()> {
+        sqlx::query("DELETE FROM upload_registry WHERE created_at < now() - interval '1 hour'")
+            .execute(&ctx.pool)
+            .await?;
+
         let rows = sqlx::query(
             "SELECT b.id, b.cover_path, bf.inbox_path
              FROM books b

@@ -135,3 +135,127 @@ async fn route_cache_epoch_invalidation_works(pool: PgPool) {
     let key_after = app.state.cache.opds_cache_key(1, "/opds").await;
     assert_ne!(key_before, key_after);
 }
+
+#[cfg(unix)]
+#[sqlx::test]
+async fn cli_serve_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: PgPool) {
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    struct KillOnDrop(Option<Child>);
+    impl Drop for KillOnDrop {
+        fn drop(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    let app = TestApp::new(pool);
+    let reader = app.create_reader().await;
+    let cookie = app.session_cookie_for(&reader).await;
+
+    let db_name: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&app.pool)
+        .await
+        .expect("current_database");
+    let base_url = std::env::var("DATABASE_URL").expect("DATABASE_URL must be set");
+    let mut parsed_url = url::Url::parse(&base_url).expect("parse DATABASE_URL");
+    parsed_url.set_path(&format!("/{db_name}"));
+    let test_db_url = parsed_url.to_string();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+    let port = probe.local_addr().expect("local_addr").port();
+    drop(probe);
+
+    let bin = env!("CARGO_BIN_EXE_api");
+    let child = Command::new(bin)
+        .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .env("DATABASE_URL", &test_db_url)
+        .env("APP_KEY", "libris-test-master-key-32-bytes!")
+        .env("APP_ENV", "testing")
+        .env("LIBRIS_PUBLIC_PATH", &app.public_dir)
+        .env("LIBRIS_INBOX_PATH", &app.inbox_dir)
+        .env("LIBRIS_LIBRARY_PATH", &app.library_dir)
+        .env("LOG_LEVEL", "warn")
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn api serve");
+    let mut child_guard = KillOnDrop(Some(child));
+
+    let client = reqwest::Client::new();
+    let health_url = format!("http://127.0.0.1:{port}/api/health/live");
+    let mut ready = false;
+    for _ in 0..100 {
+        if let Ok(resp) = client.get(&health_url).send().await
+            && resp.status().is_success()
+        {
+            ready = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(ready, "api serve did not become ready in time");
+
+    let sse_url = format!("http://127.0.0.1:{port}/api/events");
+    let mut sse_resp = client
+        .get(&sse_url)
+        .header(reqwest::header::COOKIE, &cookie)
+        .send()
+        .await
+        .expect("connect SSE");
+    assert_eq!(sse_resp.status(), reqwest::StatusCode::OK);
+
+    // Wait briefly for PgListener subscription to become active, then verify an event arrives.
+    let mut received_event = false;
+    for _ in 0..20 {
+        app::realtime::publish(
+            &app.pool,
+            &RealtimeEvent::BookDetected {
+                user_id: reader.id,
+                book_id: "cli-sse-test".to_owned(),
+            },
+        )
+        .await;
+        if let Ok(Ok(Some(chunk))) = tokio::time::timeout(Duration::from_millis(150), sse_resp.chunk()).await {
+            let text = String::from_utf8_lossy(&chunk);
+            if text.contains("event: book.detected") {
+                received_event = true;
+                break;
+            }
+        }
+    }
+    assert!(received_event, "live SSE stream must receive published event");
+
+    let pid = child_guard.0.as_ref().expect("child").id() as libc::pid_t;
+    // SAFETY: sending SIGTERM to our spawned child process.
+    let rc = unsafe { libc::kill(pid, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM to child must succeed");
+
+    // Stream must reach EOF cleanly once SseHub::close_all() runs on shutdown.
+    let eof_res = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(chunk) = sse_resp.chunk().await.expect("read SSE chunk") {
+            let _ = chunk;
+        }
+    })
+    .await;
+    assert!(eof_res.is_ok(), "SSE stream must close promptly on SIGTERM");
+
+    let mut child = child_guard.0.take().expect("take child");
+    let status = tokio::task::spawn_blocking(move || {
+        for _ in 0..100 {
+            if let Some(status) = child.try_wait().expect("try_wait") {
+                return Some(status);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let _ = child.kill();
+        None
+    })
+    .await
+    .expect("join wait")
+    .expect("api serve must exit within 5s after SIGTERM");
+    assert!(status.success(), "api serve must exit cleanly on SIGTERM, got {status}");
+}

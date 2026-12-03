@@ -233,9 +233,24 @@ pub async fn update_book_metadata(
 }
 
 pub async fn delete_book_and_collect_paths(pool: &PgPool, book_uuid: Uuid) -> AppResult<Vec<String>> {
-    let rows = sqlx::query("SELECT inbox_path, storage_path FROM book_files WHERE book_id = $1")
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_uuid.to_string())
+        .execute(&mut *tx)
+        .await?;
+
+    let cover_row = sqlx::query("SELECT cover_path FROM books WHERE id = $1 LIMIT 1 FOR UPDATE")
         .bind(book_uuid)
-        .fetch_all(pool)
+        .fetch_optional(&mut *tx)
+        .await?;
+    let Some(cover_row) = cover_row else {
+        tx.rollback().await?;
+        return Ok(Vec::new());
+    };
+
+    let rows = sqlx::query("SELECT inbox_path, storage_path FROM book_files WHERE book_id = $1 FOR UPDATE")
+        .bind(book_uuid)
+        .fetch_all(&mut *tx)
         .await?;
     let mut paths = Vec::new();
     for row in rows {
@@ -245,14 +260,15 @@ pub async fn delete_book_and_collect_paths(pool: &PgPool, book_uuid: Uuid) -> Ap
             }
         }
     }
-    if let Some(cp) = fetch_book_cover_path(pool, book_uuid).await? {
+    if let Ok(Some(cp)) = cover_row.try_get::<Option<String>, _>("cover_path") {
         paths.push(cp);
     }
 
     sqlx::query("DELETE FROM books WHERE id = $1")
         .bind(book_uuid)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
 
     Ok(paths)
 }
@@ -294,6 +310,66 @@ pub async fn register_upload(pool: &PgPool, checksum: &str, user_id: i64, filena
     .bind(filename)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Atomically claims upload ownership for `checksum` before the EPUB becomes
+/// visible in the inbox directory, returning `None` if already present in
+/// `book_files` or `upload_registry`.
+pub async fn claim_upload_registration(
+    pool: &PgPool,
+    checksum: &str,
+    user_id: i64,
+    filename: &str,
+) -> AppResult<Option<Uuid>> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(checksum)
+        .execute(&mut *tx)
+        .await?;
+
+    let existing: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM book_files WHERE checksum = $1
+         UNION ALL
+         SELECT 1 FROM upload_registry WHERE checksum = $1
+         LIMIT 1",
+    )
+    .bind(checksum)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if existing.is_some() {
+        tx.rollback().await?;
+        return Ok(None);
+    }
+
+    let id: Uuid = sqlx::query_scalar(
+        "INSERT INTO upload_registry (checksum, user_id, filename)
+         VALUES ($1, $2, $3)
+         RETURNING id",
+    )
+    .bind(checksum)
+    .bind(user_id)
+    .bind(filename)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Some(id))
+}
+
+pub async fn update_upload_registration_filename(pool: &PgPool, reg_id: Uuid, filename: &str) -> AppResult<()> {
+    sqlx::query("UPDATE upload_registry SET filename = $1 WHERE id = $2")
+        .bind(filename)
+        .bind(reg_id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn unregister_upload(pool: &PgPool, reg_id: Uuid) -> AppResult<()> {
+    sqlx::query("DELETE FROM upload_registry WHERE id = $1")
+        .bind(reg_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 

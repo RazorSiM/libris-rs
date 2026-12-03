@@ -3,10 +3,11 @@ mod common;
 use std::io::Write;
 use std::time::Duration;
 
-use app::domain::epub::compute_partial_md5;
+use app::db::repos::books as books_repo;
+use app::domain::epub::{compute_partial_md5, compute_sha256};
 use app::domain::paths::organized_book_dir;
-use app::jobs::BookOrganizeJob;
 use app::jobs::book_organize::reconcile_uncertain_commit;
+use app::jobs::{BookDetectedJob, BookOrganizeJob};
 use app::queue::JobContext;
 use app::queue::worker::Worker;
 use axum::body::Body;
@@ -457,5 +458,242 @@ async fn reconcile_uncertain_commit_preserves_committed_and_cleans_rolled_back_f
     assert!(
         committed_epub.exists() && committed_cover.exists(),
         "files must be preserved when database reconciliation fails"
+    );
+}
+
+#[sqlx::test]
+async fn reconcile_uncertain_commit_waits_for_in_flight_tx_before_deciding(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    let book_id = Uuid::new_v4();
+    let book_dir = app.library_dir.join("in-flight-book");
+    std::fs::create_dir_all(&book_dir).expect("create book_dir");
+
+    let old_epub = book_dir.join("old.epub");
+    let new_epub = book_dir.join("new.epub");
+    let new_cover = book_dir.join("new.jpg");
+    std::fs::write(&old_epub, b"old-epub").expect("write old epub");
+    std::fs::write(&new_epub, b"new-epub").expect("write new epub");
+    std::fs::write(&new_cover, b"new-cover").expect("write new cover");
+
+    sqlx::query("INSERT INTO books (id, status, title, created_by) VALUES ($1, 'review', 'Test', $2)")
+        .bind(book_id)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .expect("insert book");
+    let file_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO book_files (book_id, format, original_name, storage_path, file_size)
+         VALUES ($1, 'epub', 'old.epub', $2, 8)
+         RETURNING id",
+    )
+    .bind(book_id)
+    .bind(old_epub.to_string_lossy().to_string())
+    .fetch_one(&app.pool)
+    .await
+    .expect("insert book_file");
+
+    // 1. Writer holds advisory lock & updates rows, but has not committed yet.
+    let mut writer_tx = app.pool.begin().await.expect("begin writer tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_id.to_string())
+        .execute(&mut *writer_tx)
+        .await
+        .expect("acquire advisory lock");
+    sqlx::query("UPDATE book_files SET storage_path = $1 WHERE id = $2")
+        .bind(new_epub.to_string_lossy().to_string())
+        .bind(file_id)
+        .execute(&mut *writer_tx)
+        .await
+        .expect("update file in writer_tx");
+    sqlx::query("UPDATE books SET status = 'organized', cover_path = $1 WHERE id = $2")
+        .bind(new_cover.to_string_lossy().to_string())
+        .bind(book_id)
+        .execute(&mut *writer_tx)
+        .await
+        .expect("update book in writer_tx");
+
+    let pool_clone = app.pool.clone();
+    let paths_commit = vec![new_epub.clone(), new_cover.clone()];
+    let rec_handle = tokio::spawn(async move {
+        reconcile_uncertain_commit(&pool_clone, book_id, file_id, &paths_commit).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !rec_handle.is_finished(),
+        "recovery must wait for the in-flight writer transaction"
+    );
+    assert!(new_epub.exists() && new_cover.exists());
+
+    writer_tx.commit().await.expect("commit writer tx");
+    rec_handle.await.expect("join recovery");
+    assert!(
+        new_epub.exists() && new_cover.exists(),
+        "recovery must preserve files once the in-flight commit completes"
+    );
+
+    // 2. When writer_tx rolls back, recovery unblocks and cleans up the uncommitted files.
+    let rolled_back_epub = book_dir.join("rolled-back.epub");
+    let rolled_back_cover = book_dir.join("rolled-back.jpg");
+    std::fs::write(&rolled_back_epub, b"rb-epub").expect("write rb epub");
+    std::fs::write(&rolled_back_cover, b"rb-cover").expect("write rb cover");
+
+    let mut rb_tx = app.pool.begin().await.expect("begin rb tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_id.to_string())
+        .execute(&mut *rb_tx)
+        .await
+        .expect("acquire advisory lock 2");
+    sqlx::query("UPDATE book_files SET storage_path = $1 WHERE id = $2")
+        .bind(rolled_back_epub.to_string_lossy().to_string())
+        .bind(file_id)
+        .execute(&mut *rb_tx)
+        .await
+        .expect("update file in rb_tx");
+
+    let pool_clone2 = app.pool.clone();
+    let paths_rb = vec![rolled_back_epub.clone(), rolled_back_cover.clone()];
+    let rec_handle2 = tokio::spawn(async move {
+        reconcile_uncertain_commit(&pool_clone2, book_id, file_id, &paths_rb).await;
+    });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!rec_handle2.is_finished());
+
+    rb_tx.rollback().await.expect("rollback rb_tx");
+    rec_handle2.await.expect("join recovery 2");
+    assert!(!rolled_back_epub.exists() && !rolled_back_cover.exists());
+    assert!(new_epub.exists() && new_cover.exists());
+}
+
+#[sqlx::test]
+async fn organize_aborts_cleanly_when_book_deleted_concurrently(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    let epub_path = app.inbox_dir.join("delete-race.epub");
+    std::fs::write(&epub_path, minimal_epub("Delete Race", "Author")).expect("write epub");
+
+    let book_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO books (id, status, title, author, created_by) VALUES ($1, 'review', 'Delete Race', 'Author', $2)",
+    )
+    .bind(book_id)
+    .bind(admin.id)
+    .execute(&app.pool)
+    .await
+    .expect("insert book");
+    sqlx::query(
+        "INSERT INTO book_files (book_id, format, original_name, inbox_path, file_size)
+         VALUES ($1, 'epub', 'delete-race.epub', $2, 100)",
+    )
+    .bind(book_id)
+    .bind(epub_path.to_string_lossy().to_string())
+    .execute(&app.pool)
+    .await
+    .expect("insert book_file");
+
+    let collected = books_repo::delete_book_and_collect_paths(&app.pool, book_id)
+        .await
+        .expect("delete book");
+    assert_eq!(collected.len(), 1);
+
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    BookOrganizeJob {
+        book_id: book_id.to_string(),
+        user_id: Some(admin.id),
+    }
+    .handle(&ctx)
+    .await
+    .expect("organize after delete exits cleanly");
+
+    assert_eq!(
+        std::fs::read_dir(&app.library_dir).expect("read library_dir").count(),
+        0,
+        "deleted book must not leave orphaned files in library_dir"
+    );
+}
+
+#[sqlx::test]
+async fn non_admin_upload_records_owner_before_detection_even_without_enqueue(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let reader = app.create_reader().await;
+
+    let epub_bytes = minimal_epub("Reader Upload", "Some Author");
+    let epub_path = app.inbox_dir.join("reader-upload.epub");
+    std::fs::write(&epub_path, &epub_bytes).expect("write epub");
+    let checksum = compute_sha256(&epub_path).expect("sha256");
+
+    let reg_id = books_repo::claim_upload_registration(&app.pool, &checksum, reader.id, "reader-upload.epub")
+        .await
+        .expect("claim registration")
+        .expect("registration id");
+
+    // Duplicate upload attempt must be rejected while registration is active.
+    assert!(
+        books_repo::claim_upload_registration(&app.pool, &checksum, admin.id, "dup.epub")
+            .await
+            .expect("dup claim")
+            .is_none()
+    );
+
+    // Simulate watcher running BookDetectedJob after an interrupted HTTP handler never called enqueue.
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    BookDetectedJob {
+        file_path: epub_path.to_string_lossy().to_string(),
+    }
+    .handle(&ctx)
+    .await
+    .expect("detect book");
+
+    let created_by: i64 = sqlx::query_scalar("SELECT created_by FROM books LIMIT 1")
+        .fetch_one(&app.pool)
+        .await
+        .expect("query created_by");
+    assert_eq!(
+        created_by, reader.id,
+        "book must be owned by uploader, not fallback admin"
+    );
+    assert_ne!(created_by, admin.id);
+
+    let reg_remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM upload_registry WHERE id = $1")
+        .bind(reg_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("count remaining reg");
+    assert_eq!(reg_remaining, 0);
+
+    // Unregistering a failed upload frees the checksum for retry.
+    let epub2_bytes = minimal_epub("Retryable Upload", "Author");
+    let epub2_path = app.inbox_dir.join("retryable.epub");
+    std::fs::write(&epub2_path, &epub2_bytes).expect("write epub2");
+    let checksum2 = compute_sha256(&epub2_path).expect("sha256 2");
+    let reg2 = books_repo::claim_upload_registration(&app.pool, &checksum2, reader.id, "retryable.epub")
+        .await
+        .expect("claim 2")
+        .expect("reg2");
+    books_repo::unregister_upload(&app.pool, reg2)
+        .await
+        .expect("unregister 2");
+    assert!(
+        books_repo::claim_upload_registration(&app.pool, &checksum2, reader.id, "retryable.epub")
+            .await
+            .expect("reclaim 2")
+            .is_some()
     );
 }

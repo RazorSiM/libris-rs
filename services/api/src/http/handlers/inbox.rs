@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::Json;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
@@ -483,13 +485,14 @@ pub async fn upload(
             continue;
         };
 
-        if books_repo::is_checksum_uploaded(&state.pool, &checksum).await? {
+        let Some(reg_id) = books_repo::claim_upload_registration(&state.pool, &checksum, user.id, &client_name).await?
+        else {
             skipped.push(SkippedFileItemDto {
                 filename: client_name,
                 reason: "Duplicate file already in library or inbox".to_owned(),
             });
             continue;
-        }
+        };
 
         let stem = Path::new(&raw_name)
             .file_stem()
@@ -497,12 +500,48 @@ pub async fn upload(
             .unwrap_or("book")
             .to_owned();
         let inbox_clone = inbox_dir.clone();
-        let tmp_move = tmp_guard.path().to_path_buf();
-        let dest =
-            tokio::task::spawn_blocking(move || publish_file_no_overwrite(&tmp_move, &inbox_clone, &stem, "epub"))
-                .await
-                .map_err(|e| AppError::msg(format!("Upload write panicked: {e}")))??;
-        tmp_guard.disarm();
+
+        struct CancelOnDrop(Option<Arc<AtomicBool>>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                if let Some(flag) = self.0.take() {
+                    flag.store(true, Ordering::Release);
+                }
+            }
+        }
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let mut cancel_guard = CancelOnDrop(Some(Arc::clone(&cancelled)));
+        let pool_cleanup = state.pool.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let publish_res = tokio::task::spawn_blocking(move || -> AppResult<Option<PathBuf>> {
+            if cancelled.load(Ordering::Acquire) {
+                rt_handle.spawn(async move {
+                    let _ = books_repo::unregister_upload(&pool_cleanup, reg_id).await;
+                });
+                return Ok(None);
+            }
+            match publish_file_no_overwrite(tmp_guard.path(), &inbox_clone, &stem, "epub") {
+                Ok(dest) => {
+                    tmp_guard.disarm();
+                    Ok(Some(dest))
+                }
+                Err(err) => {
+                    rt_handle.spawn(async move {
+                        let _ = books_repo::unregister_upload(&pool_cleanup, reg_id).await;
+                    });
+                    Err(err)
+                }
+            }
+        })
+        .await
+        .map_err(|e| AppError::msg(format!("Upload write panicked: {e}")))??;
+
+        cancel_guard.0 = None;
+        let Some(dest) = publish_res else {
+            continue;
+        };
 
         let dest_filename = dest
             .file_name()
@@ -510,7 +549,7 @@ pub async fn upload(
             .unwrap_or("book.epub")
             .to_owned();
 
-        books_repo::register_upload(&state.pool, &checksum, user.id, &dest_filename).await?;
+        let _ = books_repo::update_upload_registration_filename(&state.pool, reg_id, &dest_filename).await;
 
         let dest_str = dest.to_string_lossy().to_string();
         let dedup = format!("book_detected:{dest_str}");

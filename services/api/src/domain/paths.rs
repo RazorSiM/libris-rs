@@ -2,7 +2,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, AppResult};
 
-pub fn sanitize_filename(name: &str) -> String {
+const MAX_FILENAME_BYTES: usize = 255;
+const MAX_EXTENSION_BYTES: usize = 16;
+const UUID_SUFFIX_BYTES: usize = 37; // "-<36-byte uuid>"
+
+fn sanitize_component(name: &str, max_bytes: usize, fallback: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| match c {
@@ -12,10 +16,35 @@ pub fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_matches('.');
-    if trimmed.is_empty() {
-        "Unknown".to_owned()
+    let mut end = trimmed.floor_char_boundary(max_bytes.min(trimmed.len()));
+    while end > 0 && !trimmed[..end].ends_with(|c: char| !c.is_whitespace() && c != '.') {
+        let trimmed_slice = trimmed[..end].trim_end().trim_end_matches('.');
+        end = trimmed_slice.len();
+    }
+    let slice = &trimmed[..end];
+    if slice.is_empty() {
+        let fb_end = fallback.floor_char_boundary(max_bytes.min(fallback.len()));
+        fallback[..fb_end].to_owned()
     } else {
-        trimmed.chars().take(120).collect()
+        slice.to_owned()
+    }
+}
+
+pub fn sanitize_filename(name: &str) -> String {
+    let char_capped: String = name.chars().take(120).collect();
+    sanitize_component(&char_capped, 200, "Unknown")
+}
+
+fn clean_extension(ext: &str) -> String {
+    let filtered: String = ext
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(MAX_EXTENSION_BYTES)
+        .collect();
+    if filtered.is_empty() {
+        "epub".to_owned()
+    } else {
+        filtered
     }
 }
 
@@ -36,13 +65,9 @@ pub fn assert_path_within_root(root: &Path, candidate: &Path) -> AppResult<PathB
 }
 
 pub fn next_available_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let base = sanitize_filename(stem);
-    let clean_ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let clean_ext = if clean_ext.is_empty() {
-        "epub"
-    } else {
-        clean_ext.as_str()
-    };
+    let clean_ext = clean_extension(ext);
+    let stem_budget = MAX_FILENAME_BYTES.saturating_sub(UUID_SUFFIX_BYTES + 1 + clean_ext.len());
+    let base = sanitize_component(stem, stem_budget, "book");
     let mut candidate = dir.join(format!("{base}.{clean_ext}"));
     if !candidate.exists() {
         return candidate;
@@ -57,9 +82,10 @@ pub fn next_available_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
 }
 
 pub fn organized_book_dir(library_root: &Path, author: Option<&str>, title: Option<&str>, book_id: &str) -> PathBuf {
-    let author_dir = sanitize_filename(author.unwrap_or("Unknown Author"));
-    let title_part = sanitize_filename(title.unwrap_or("Untitled"));
-    let safe_id = sanitize_filename(book_id);
+    let author_dir = sanitize_component(author.unwrap_or("Unknown Author"), MAX_FILENAME_BYTES, "Unknown Author");
+    let safe_id = sanitize_component(book_id, 64, "unknown");
+    let title_budget = MAX_FILENAME_BYTES.saturating_sub(3 + safe_id.len()); // " (<id>)"
+    let title_part = sanitize_component(title.unwrap_or("Untitled"), title_budget, "Untitled");
     library_root.join(author_dir).join(format!("{title_part} ({safe_id})"))
 }
 
@@ -125,11 +151,11 @@ fn rename_noreplace(src: &Path, dest: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         let err = std::io::Error::last_os_error();
-        return match err.raw_os_error() {
+        match err.raw_os_error() {
             Some(libc::EEXIST) => Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, err)),
             Some(libc::ENOTSUP | libc::EINVAL) => Err(std::io::Error::new(std::io::ErrorKind::Unsupported, err)),
             _ => Err(err),
-        };
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -202,17 +228,16 @@ where
     )))
 }
 
-fn publish_staged_via_fallback(
-    staged: &Path,
-    original_src: Option<&Path>,
+fn publish_file_fallback_with<F>(
+    src: &Path,
     dir: &Path,
     base: &str,
     clean_ext: &str,
-) -> AppResult<PathBuf> {
-    publish_staged_with(staged, original_src, dir, base, clean_ext, rename_noreplace)
-}
-
-pub(crate) fn publish_file_fallback(src: &Path, dir: &Path, base: &str, clean_ext: &str) -> AppResult<PathBuf> {
+    rename_fn: F,
+) -> AppResult<PathBuf>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
     let already_hidden_in_dir = src.parent() == Some(dir)
         && src
             .file_name()
@@ -220,30 +245,43 @@ pub(crate) fn publish_file_fallback(src: &Path, dir: &Path, base: &str, clean_ex
             .is_some_and(|n| n.starts_with('.'));
 
     if already_hidden_in_dir {
-        publish_staged_via_fallback(src, None, dir, base, clean_ext)
+        publish_staged_with(src, None, dir, base, clean_ext, rename_fn)
     } else {
         let mut staged_guard = stage_hidden_copy(src, dir)?;
         let staged = staged_guard.0.as_ref().expect("staged path present").clone();
-        let dest = publish_staged_via_fallback(&staged, Some(src), dir, base, clean_ext)?;
+        let dest = publish_staged_with(&staged, Some(src), dir, base, clean_ext, rename_fn)?;
         staged_guard.0 = None;
         Ok(dest)
     }
 }
 
-/// Atomically publish `src` into `dir` under a unique non-existing filename,
-/// refusing to overwrite any existing destination file.
-pub fn publish_file_no_overwrite(src: &Path, dir: &Path, stem: &str, ext: &str) -> AppResult<PathBuf> {
-    let base = sanitize_filename(stem);
-    let clean_ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    let clean_ext = if clean_ext.is_empty() {
-        "epub"
-    } else {
-        clean_ext.as_str()
-    };
+#[cfg(test)]
+pub(crate) fn publish_file_fallback(src: &Path, dir: &Path, base: &str, clean_ext: &str) -> AppResult<PathBuf> {
+    let clean_ext = clean_extension(clean_ext);
+    let stem_budget = MAX_FILENAME_BYTES.saturating_sub(UUID_SUFFIX_BYTES + 1 + clean_ext.len());
+    let base = sanitize_component(base, stem_budget, "book");
+    publish_file_fallback_with(src, dir, &base, &clean_ext, rename_noreplace)
+}
 
-    for name in candidate_names(&base, clean_ext) {
+pub(crate) fn publish_file_no_overwrite_with<L, R>(
+    src: &Path,
+    dir: &Path,
+    stem: &str,
+    ext: &str,
+    mut hard_link_fn: L,
+    rename_fn: R,
+) -> AppResult<PathBuf>
+where
+    L: FnMut(&Path, &Path) -> std::io::Result<()>,
+    R: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let clean_ext = clean_extension(ext);
+    let stem_budget = MAX_FILENAME_BYTES.saturating_sub(UUID_SUFFIX_BYTES + 1 + clean_ext.len());
+    let base = sanitize_component(stem, stem_budget, "book");
+
+    for name in candidate_names(&base, &clean_ext) {
         let dest = dir.join(name);
-        match std::fs::hard_link(src, &dest) {
+        match hard_link_fn(src, &dest) {
             Ok(()) => {
                 let _ = std::fs::remove_file(src);
                 return Ok(dest);
@@ -252,16 +290,21 @@ pub fn publish_file_no_overwrite(src: &Path, dir: &Path, stem: &str, ext: &str) 
             Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
                 let mut staged_guard = stage_hidden_copy(src, dir)?;
                 let staged = staged_guard.0.as_ref().expect("staged path present").clone();
-                for staged_name in candidate_names(&base, clean_ext) {
+                for staged_name in candidate_names(&base, &clean_ext) {
                     let staged_dest = dir.join(staged_name);
-                    match std::fs::hard_link(&staged, &staged_dest) {
+                    match hard_link_fn(&staged, &staged_dest) {
                         Ok(()) => {
                             let _ = std::fs::remove_file(src);
                             return Ok(staged_dest);
                         }
                         Err(link_err) if link_err.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                        Err(link_err) if link_err.kind() == std::io::ErrorKind::Unsupported => {
-                            let published = publish_staged_via_fallback(&staged, Some(src), dir, &base, clean_ext)?;
+                        Err(link_err)
+                            if matches!(
+                                link_err.kind(),
+                                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                            ) =>
+                        {
+                            let published = publish_staged_with(&staged, Some(src), dir, &base, &clean_ext, rename_fn)?;
                             staged_guard.0 = None;
                             return Ok(published);
                         }
@@ -273,8 +316,15 @@ pub fn publish_file_no_overwrite(src: &Path, dir: &Path, stem: &str, ext: &str) 
                     dir.display()
                 )));
             }
-            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => {
-                return publish_file_fallback(src, dir, &base, clean_ext);
+            // Linux filesystems without hard-link support can return EPERM (PermissionDenied)
+            // in addition to EOPNOTSUPP (Unsupported).
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return publish_file_fallback_with(src, dir, &base, &clean_ext, rename_fn);
             }
             Err(e) => return Err(e.into()),
         }
@@ -286,10 +336,17 @@ pub fn publish_file_no_overwrite(src: &Path, dir: &Path, stem: &str, ext: &str) 
     )))
 }
 
+/// Atomically publish `src` into `dir` under a unique non-existing filename,
+/// refusing to overwrite any existing destination file.
+pub fn publish_file_no_overwrite(src: &Path, dir: &Path, stem: &str, ext: &str) -> AppResult<PathBuf> {
+    publish_file_no_overwrite_with(src, dir, stem, ext, |s, d| std::fs::hard_link(s, d), rename_noreplace)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        organized_book_dir, publish_file_fallback, publish_file_no_overwrite, publish_staged_with, rename_noreplace,
+        organized_book_dir, publish_file_fallback, publish_file_no_overwrite, publish_file_no_overwrite_with,
+        publish_staged_with, rename_noreplace,
     };
 
     #[test]
@@ -345,6 +402,48 @@ mod tests {
             "11111111-0000-4000-8000-000000000002",
         );
         assert_ne!(dir_a, dir_b);
+    }
+
+    #[test]
+    fn organized_book_dir_fits_255_byte_limit_for_multibyte_titles() {
+        let base = std::env::temp_dir().join(format!("libris-utf8-dir-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).expect("create base dir");
+        let uuid_str = "11111111-2222-4333-8444-555555555555";
+
+        for title in ["本".repeat(80), "本".repeat(120)] {
+            let author = "著".repeat(100);
+            let dir = organized_book_dir(&base, Some(&author), Some(&title), uuid_str);
+            for comp in dir.components() {
+                assert!(comp.as_os_str().len() <= 255);
+            }
+            let leaf = dir.file_name().unwrap().to_str().unwrap();
+            assert!(leaf.ends_with(&format!("({uuid_str})")));
+            std::fs::create_dir_all(&dir).expect("create multibyte book dir on disk");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_fits_255_byte_limit_for_multibyte_stems_and_long_ext() {
+        let dir = std::env::temp_dir().join(format!("libris-utf8-file-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let stem = "書".repeat(120);
+        let long_ext = "epubverylongextensionname";
+
+        let src1 = dir.join(".tmp-1");
+        std::fs::write(&src1, b"one").expect("write src1");
+        let dest1 = publish_file_no_overwrite(&src1, &dir, &stem, long_ext).expect("publish 1");
+        assert!(dest1.file_name().unwrap().len() <= 255);
+
+        let src2 = dir.join(".tmp-2");
+        std::fs::write(&src2, b"two").expect("write src2");
+        let dest2 = publish_file_no_overwrite(&src2, &dir, &stem, long_ext).expect("publish 2");
+        assert!(dest2.file_name().unwrap().len() <= 255);
+        assert_ne!(dest1, dest2);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -410,6 +509,118 @@ mod tests {
         assert!(!dest_dir.join("missing.epub").exists());
 
         let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_falls_back_on_eperm_permission_denied() {
+        let dir = std::env::temp_dir().join(format!("libris-eperm-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let existing = dir.join("book.epub");
+        std::fs::write(&existing, b"existing-sentinel").expect("write existing");
+
+        let src = dir.join(".upload-eperm.tmp");
+        std::fs::write(&src, b"new-payload").expect("write src");
+
+        let dest = publish_file_no_overwrite_with(
+            &src,
+            &dir,
+            "book",
+            "epub",
+            |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM")),
+            rename_noreplace,
+        )
+        .expect("EPERM hard link must fall back to rename_noreplace");
+
+        assert_eq!(dest, dir.join("book-1.epub"));
+        assert_eq!(std::fs::read(&existing).expect("read existing"), b"existing-sentinel");
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"new-payload");
+        assert!(!src.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_falls_back_on_unsupported() {
+        let dir = std::env::temp_dir().join(format!("libris-unsup-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src = dir.join(".upload-unsup.tmp");
+        std::fs::write(&src, b"payload").expect("write src");
+
+        let dest = publish_file_no_overwrite_with(
+            &src,
+            &dir,
+            "book",
+            "epub",
+            |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "EOPNOTSUPP")),
+            rename_noreplace,
+        )
+        .expect("Unsupported hard link must fall back to rename_noreplace");
+
+        assert_eq!(dest, dir.join("book.epub"));
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"payload");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_cross_device_falls_back_on_eperm() {
+        let base_dir = std::env::temp_dir().join(format!("libris-exdev-eperm-{}", uuid::Uuid::new_v4()));
+        let src_dir = base_dir.join("src");
+        let dest_dir = base_dir.join("dest");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+        std::fs::create_dir_all(&dest_dir).expect("create dest dir");
+
+        let src = src_dir.join("book.epub");
+        std::fs::write(&src, b"cross-device-payload").expect("write src");
+
+        let mut calls = 0usize;
+        let dest = publish_file_no_overwrite_with(
+            &src,
+            &dest_dir,
+            "book",
+            "epub",
+            |_s, _d| {
+                calls += 1;
+                if calls == 1 {
+                    Err(std::io::Error::new(std::io::ErrorKind::CrossesDevices, "EXDEV"))
+                } else {
+                    Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM"))
+                }
+            },
+            rename_noreplace,
+        )
+        .expect("EXDEV then EPERM must fall back to rename_noreplace");
+
+        assert_eq!(dest, dest_dir.join("book.epub"));
+        assert_eq!(std::fs::read(&dest).expect("read dest"), b"cross-device-payload");
+        assert!(!src.exists());
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn publish_file_no_overwrite_propagates_error_when_both_link_and_rename_fail() {
+        let dir = std::env::temp_dir().join(format!("libris-both-fail-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let src = dir.join(".upload-fail.tmp");
+        std::fs::write(&src, b"payload").expect("write src");
+
+        let err = publish_file_no_overwrite_with(
+            &src,
+            &dir,
+            "book",
+            "epub",
+            |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM")),
+            |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "real EPERM")),
+        )
+        .expect_err("must propagate error when rename also fails");
+        assert!(err.to_string().contains("real EPERM"));
+        assert!(src.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
