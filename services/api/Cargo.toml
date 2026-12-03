@@ -55,6 +55,9 @@ uuid = { version = "1.29.3", features = ["v4", "serde"] }
 whatlang = "0.18.0"
 zip = "9.9.0"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 http-body-util = "0.1"
 

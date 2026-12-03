@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use axum::Json;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::auth::extractors::ApiCaller;
 use crate::db::repos::{books as books_repo, library_catalog};
 use crate::domain::epub::{compute_sha256, is_valid_epub};
-use crate::domain::paths::{assert_path_within_root, next_available_path, sanitize_filename};
+use crate::domain::paths::{assert_path_within_root, publish_file_no_overwrite, sanitize_filename};
 use crate::error::{AppError, AppResult};
 use crate::http::dto::book_dto::{BookDto, CandidateDto, PaginationDto};
 use crate::http::handlers::auth::OkResponse;
@@ -23,6 +23,44 @@ use crate::state::AppState;
 
 const MAX_UPLOAD_FILES: usize = 50;
 const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().expect("TempFileGuard active")
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+async fn create_guarded_temp_file(path: PathBuf) -> AppResult<(tokio::fs::File, TempFileGuard)> {
+    let (std_file, guard) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, TempFileGuard)> {
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        let guard = TempFileGuard::new(path);
+        Ok((file, guard))
+    })
+    .await
+    .map_err(|e| AppError::msg(format!("Upload temp file create panicked: {e}")))??;
+
+    Ok((tokio::fs::File::from_std(std_file), guard))
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -399,7 +437,7 @@ pub async fn upload(
         }
 
         let hidden_tmp = inbox_dir.join(format!(".upload-{}.tmp", Uuid::new_v4()));
-        let mut tmp_file = tokio::fs::File::create(&hidden_tmp).await?;
+        let (mut tmp_file, mut tmp_guard) = create_guarded_temp_file(hidden_tmp).await?;
         let mut size = 0u64;
         let mut too_large = false;
 
@@ -419,7 +457,6 @@ pub async fn upload(
         drop(tmp_file);
 
         if too_large {
-            let _ = tokio::fs::remove_file(&hidden_tmp).await;
             errors.push(ErrorFileItemDto {
                 filename: client_name,
                 error: "File exceeds 100 MB limit".to_owned(),
@@ -427,7 +464,7 @@ pub async fn upload(
             continue;
         }
 
-        let tmp_check = hidden_tmp.clone();
+        let tmp_check = tmp_guard.path().to_path_buf();
         let validation = tokio::task::spawn_blocking(move || -> AppResult<Option<String>> {
             if !is_valid_epub(&tmp_check) {
                 return Ok(None);
@@ -439,7 +476,6 @@ pub async fn upload(
         .map_err(|e| AppError::msg(format!("Upload validation panicked: {e}")))??;
 
         let Some(checksum) = validation else {
-            let _ = tokio::fs::remove_file(&hidden_tmp).await;
             errors.push(ErrorFileItemDto {
                 filename: client_name,
                 error: "File is not a valid EPUB".to_owned(),
@@ -448,7 +484,6 @@ pub async fn upload(
         };
 
         if books_repo::is_checksum_uploaded(&state.pool, &checksum).await? {
-            let _ = tokio::fs::remove_file(&hidden_tmp).await;
             skipped.push(SkippedFileItemDto {
                 filename: client_name,
                 reason: "Duplicate file already in library or inbox".to_owned(),
@@ -462,17 +497,12 @@ pub async fn upload(
             .unwrap_or("book")
             .to_owned();
         let inbox_clone = inbox_dir.clone();
-        let tmp_move = hidden_tmp.clone();
-        let dest = tokio::task::spawn_blocking(move || -> AppResult<std::path::PathBuf> {
-            let dest = next_available_path(&inbox_clone, &stem, "epub");
-            if let Err(err) = std::fs::rename(&tmp_move, &dest) {
-                let _ = std::fs::remove_file(&tmp_move);
-                return Err(err.into());
-            }
-            Ok(dest)
-        })
-        .await
-        .map_err(|e| AppError::msg(format!("Upload write panicked: {e}")))??;
+        let tmp_move = tmp_guard.path().to_path_buf();
+        let dest =
+            tokio::task::spawn_blocking(move || publish_file_no_overwrite(&tmp_move, &inbox_clone, &stem, "epub"))
+                .await
+                .map_err(|e| AppError::msg(format!("Upload write panicked: {e}")))??;
+        tmp_guard.disarm();
 
         let dest_filename = dest
             .file_name()
@@ -520,4 +550,77 @@ pub async fn upload(
         }),
     )
         .into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::task::{Context, RawWaker, RawWakerVTable, Waker};
+
+    use super::create_guarded_temp_file;
+
+    fn noop_waker() -> Waker {
+        fn clone(_: *const ()) -> RawWaker {
+            RawWaker::new(std::ptr::null(), &VTABLE)
+        }
+        fn noop(_: *const ()) {}
+        static VTABLE: RawWakerVTable = RawWakerVTable::new(clone, noop, noop, noop);
+        // SAFETY: VTABLE functions are all no-ops that do not dereference the null pointer.
+        unsafe { Waker::from_raw(RawWaker::new(std::ptr::null(), &VTABLE)) }
+    }
+
+    #[test]
+    fn cancelled_create_guarded_temp_file_cleans_up_queued_file() {
+        let dir = std::env::temp_dir().join(format!("libris-upload-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let tmp_path = dir.join(".upload-cancel-test.tmp");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("build runtime");
+
+        rt.block_on(async {
+            let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+            // Occupy the single blocking thread so the temp-file creation stays queued.
+            let blocker = tokio::task::spawn_blocking(move || {
+                let _ = started_tx.send(());
+                let _ = release_rx.blocking_recv();
+            });
+            started_rx.await.expect("blocker started");
+
+            let mut fut = Box::pin(create_guarded_temp_file(tmp_path.clone()));
+            let waker = noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+            assert!(!tmp_path.exists(), "file must not exist before blocking task runs");
+
+            // Cancel the async operation while creation is still queued on the blocking pool.
+            drop(fut);
+
+            let _ = release_tx.send(());
+            blocker.await.expect("blocker finished");
+
+            // Drain the single blocking thread so the queued create task completes and drops its guard.
+            tokio::task::spawn_blocking(|| ())
+                .await
+                .expect("sentinel blocking task");
+
+            assert!(
+                !tmp_path.exists(),
+                "queued temp file must be cleaned up on cancellation"
+            );
+            assert_eq!(
+                std::fs::read_dir(&dir).expect("read dir").count(),
+                0,
+                "temp dir must have no orphan files"
+            );
+        });
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

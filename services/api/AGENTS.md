@@ -8,10 +8,10 @@
 
 ## Auth Extractors & Authorization (`src/auth/`, `src/policies/book_policy.rs`)
 
-- `AuthUser` / `AdminUser` authenticate either Bearer/`x-api-key` app passwords or session cookies, rejecting banned users.
-- `deny_app_password` (`require_cookie_session`) blocks app passwords from sensitive account/admin/credential/settings endpoints.
-- `OpdsBasicAuth` validates HTTP Basic app passwords and spawns an async `last_used_at` update only when older than 60s (avoiding synchronous row locks on reads).
-- `KoSyncAuth` caches the `APP_KEY`-derived pepper and verifies `x-auth-user` / `x-auth-key`.
+- `ApiCaller` authenticates either Bearer/`x-api-key` app passwords or session cookies, rejecting banned users.
+- `SessionUser` / `AdminUser` require a cookie session (blocking app passwords from sensitive account/admin/credential/settings endpoints).
+- `OpdsUser` validates HTTP Basic app passwords and spawns an async `last_used_at` update only when older than 60s (avoiding synchronous row locks on reads).
+- `KosyncUser` caches the `APP_KEY`-derived pepper and verifies `x-auth-user` / `x-auth-key`.
 - Enforce ownership/admin checks via `BookPolicy`.
 
 ## Sessions, Caching & SSE (`src/auth/session_store.rs`, `src/cache/mod.rs`, `src/realtime/`)

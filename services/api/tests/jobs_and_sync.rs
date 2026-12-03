@@ -1,14 +1,23 @@
 mod common;
 
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use app::queue::JobContext;
+use app::jobs::BookDetectedJob;
+use app::jobs::BookOrganizeJob;
 use app::queue::scheduler;
 use app::queue::worker::Worker;
+use app::queue::{JobContext, JobLease};
+use app::watcher::inbox_watch::InboxReconciler;
 use chrono::{TimeZone, Utc};
 use common::TestApp;
 use serde_json::json;
 use sqlx::PgPool;
+use uuid::Uuid;
+use zip::ZipWriter;
+use zip::write::SimpleFileOptions;
 
 #[sqlx::test]
 async fn admin_can_manage_jobs_retry_failed_and_pause_resume(pool: PgPool) {
@@ -58,6 +67,7 @@ async fn admin_can_manage_jobs_retry_failed_and_pause_resume(pool: PgPool) {
         config: app.state.config.clone(),
         keys: app.state.keys.clone(),
         queue: app.state.queue.clone(),
+        lease: None,
     };
     let worker = Worker::new(ctx.clone());
     let claimed_while_paused = worker
@@ -117,6 +127,7 @@ async fn queue_dedup_backoff_and_failed_jobs(pool: PgPool) {
         config: app.state.config.clone(),
         keys: app.state.keys.clone(),
         queue: app.state.queue.clone(),
+        lease: None,
     };
     let worker = Worker::new(ctx);
 
@@ -257,4 +268,555 @@ async fn scheduler_claims_slot_once_across_concurrent_instances(pool: PgPool) {
         .await
         .unwrap();
     assert_eq!(jobs, 1);
+}
+
+#[sqlx::test]
+async fn stale_worker_cannot_ack_or_clobber_reclaimed_job(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    let worker = Worker::new(ctx);
+
+    let job_id = app
+        .state
+        .queue
+        .enqueue("default", "progress_history_cleanup", json!({}), None, 3)
+        .await
+        .expect("enqueue")
+        .expect("job id");
+
+    let job_a = worker
+        .claim_next(&["default".to_owned()])
+        .await
+        .expect("claim A")
+        .expect("job A");
+    let lease_a = job_a.lease_token.expect("lease A");
+    assert_eq!(job_a.id, job_id);
+
+    // Simulate worker A stalling beyond STALE_RESERVATION_AGE and reaper reclaiming the job.
+    sqlx::query("UPDATE jobs SET reserved_at = now() - interval '10 minutes' WHERE id = $1")
+        .bind(job_id)
+        .execute(&app.pool)
+        .await
+        .expect("age reservation");
+
+    let reclaimed = app
+        .state
+        .queue
+        .reclaim_stale_reservations(Duration::from_secs(300))
+        .await
+        .expect("reclaim");
+    assert_eq!(reclaimed, 1);
+
+    // Worker B claims the job and receives a new lease token.
+    let job_b = worker
+        .claim_next(&["default".to_owned()])
+        .await
+        .expect("claim B")
+        .expect("job B");
+    let lease_b = job_b.lease_token.expect("lease B");
+    assert_eq!(job_b.id, job_id);
+    assert_ne!(lease_a, lease_b);
+
+    // Stale worker A cannot heartbeat, retry, complete, or dead-letter worker B's reservation.
+    assert!(!Worker::heartbeat_job(&app.pool, job_id, lease_a).await.unwrap());
+    assert!(!Worker::retry_job(&app.pool, job_id, lease_a, 10.0).await.unwrap());
+    assert!(!Worker::complete_job(&app.pool, job_id, lease_a).await.unwrap());
+    assert!(
+        !Worker::fail_job(&app.pool, &job_a, lease_a, "stale failure")
+            .await
+            .unwrap()
+    );
+
+    let failed_count: i64 = sqlx::query_scalar("SELECT count(*) FROM failed_jobs")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed_count, 0);
+
+    // Worker B still owns the lease and can complete it.
+    assert!(Worker::complete_job(&app.pool, job_id, lease_b).await.unwrap());
+    let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+fn minimal_test_epub(title: &str, author: &str) -> Vec<u8> {
+    let mut cursor = std::io::Cursor::new(Vec::new());
+    {
+        let mut zip = ZipWriter::new(&mut cursor);
+        let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let deflated = SimpleFileOptions::default();
+
+        zip.start_file("mimetype", stored).unwrap();
+        zip.write_all(b"application/epub+zip").unwrap();
+
+        zip.start_file("META-INF/container.xml", deflated).unwrap();
+        zip.write_all(
+            br#"<?xml version="1.0"?>
+<container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
+  <rootfiles>
+    <rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/>
+  </rootfiles>
+</container>"#,
+        )
+        .unwrap();
+
+        zip.start_file("OEBPS/content.opf", deflated).unwrap();
+        let opf = format!(
+            r#"<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://www.idpf.org/dc/elements/1.1/" version="3.0">
+  <metadata xmlns:dc="http://purl.org/dc/elements/1.1/">
+    <dc:title>{title}</dc:title>
+    <dc:creator>{author}</dc:creator>
+    <dc:language>en</dc:language>
+  </metadata>
+  <manifest/>
+  <spine/>
+</package>"#
+        );
+        zip.write_all(opf.as_bytes()).unwrap();
+        zip.finish().unwrap();
+    }
+    cursor.into_inner()
+}
+
+#[sqlx::test(migrations = false)]
+async fn existing_v1_database_upgrades_cleanly(pool: PgPool) {
+    let temp_dir = std::env::temp_dir().join(format!("libris-mig-test-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&temp_dir).expect("create temp migrations dir");
+
+    let src_v1 = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/0001_initial_schema.sql");
+    std::fs::copy(&src_v1, temp_dir.join("0001_initial_schema.sql")).expect("copy 0001");
+
+    let v1_migrator = sqlx::migrate::Migrator::new(temp_dir.as_path())
+        .await
+        .expect("load v1 migrator");
+    v1_migrator.run(&pool).await.expect("apply v1 schema");
+
+    let has_col_before: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'lease_token'
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check lease_token before upgrade");
+    assert!(!has_col_before, "v1 schema must not have lease_token yet");
+
+    app::db::run_migrations(&pool)
+        .await
+        .expect("upgrade existing v1 database to current migrations");
+
+    let has_col_after: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'jobs' AND column_name = 'lease_token'
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check lease_token after upgrade");
+    assert!(has_col_after, "forward migration must add jobs.lease_token");
+
+    let lease = Uuid::new_v4();
+    let inserted_lease: Option<Uuid> = sqlx::query_scalar(
+        "INSERT INTO jobs (queue, job_type, payload, lease_token)
+         VALUES ('default', 'progress_history_cleanup', '{}'::jsonb, $1)
+         RETURNING lease_token",
+    )
+    .bind(lease)
+    .fetch_one(&pool)
+    .await
+    .expect("insert job with lease_token");
+    assert_eq!(inserted_lease, Some(lease));
+
+    let _ = std::fs::remove_dir_all(&temp_dir);
+}
+
+#[sqlx::test]
+async fn worker_cancels_running_job_when_heartbeat_detects_lease_loss(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    let worker = Worker::new(ctx).with_heartbeat_interval(Duration::from_millis(25));
+
+    let job_id = app
+        .state
+        .queue
+        .enqueue("default", "progress_history_cleanup", json!({}), None, 3)
+        .await
+        .expect("enqueue")
+        .expect("job_id");
+    let job = worker
+        .claim_next(&["default".to_owned()])
+        .await
+        .expect("claim")
+        .expect("job");
+    let lease_a = job.lease_token.expect("lease_a");
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let completed_c = Arc::clone(&completed);
+    let dropped_c = Arc::clone(&dropped);
+
+    let run_fut = worker.run_with_lease(job_id, lease_a, move |_job_ctx| async move {
+        struct DropFlag(Arc<AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        let _guard = DropFlag(dropped_c);
+        let _ = started_tx.send(());
+        std::future::pending::<()>().await;
+        completed_c.store(true, Ordering::Release);
+        Ok(())
+    });
+
+    let steal_fut = async {
+        started_rx.await.expect("job started");
+        sqlx::query("UPDATE jobs SET lease_token = $1 WHERE id = $2")
+            .bind(Uuid::new_v4())
+            .bind(job_id)
+            .execute(&app.pool)
+            .await
+            .expect("steal lease");
+    };
+
+    let (run_res, _) = tokio::join!(tokio::time::timeout(Duration::from_secs(2), run_fut), steal_fut);
+    let inner = run_res.expect("run_with_lease must cancel promptly on lease loss");
+    assert!(inner.is_none(), "aborted job must return None");
+    assert!(
+        dropped.load(Ordering::Acquire),
+        "cancelled handler future must be dropped"
+    );
+    assert!(
+        !completed.load(Ordering::Acquire),
+        "cancelled handler must not complete"
+    );
+}
+
+#[sqlx::test]
+async fn stale_lease_organizer_does_not_write_library_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    let epub_path = app.inbox_dir.join("stale-lease.epub");
+    std::fs::write(&epub_path, minimal_test_epub("Stale Book", "Author")).expect("write epub");
+
+    let book_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO books (id, status, title, author, created_by) VALUES ($1, 'review', 'Stale Book', 'Author', $2)",
+    )
+    .bind(book_id)
+    .bind(admin.id)
+    .execute(&app.pool)
+    .await
+    .expect("insert book");
+    sqlx::query(
+        "INSERT INTO book_files (book_id, format, original_name, inbox_path, file_size)
+         VALUES ($1, 'epub', 'stale-lease.epub', $2, 100)",
+    )
+    .bind(book_id)
+    .bind(epub_path.to_string_lossy().to_string())
+    .execute(&app.pool)
+    .await
+    .expect("insert book_file");
+
+    let job_id = app
+        .state
+        .queue
+        .enqueue(
+            "book-organize",
+            "book_organize",
+            json!({ "book_id": book_id.to_string(), "user_id": admin.id }),
+            None,
+            3,
+        )
+        .await
+        .expect("enqueue")
+        .expect("job_id");
+
+    let worker = Worker::new(JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    });
+    let claimed = worker
+        .claim_next(&["book-organize".to_owned()])
+        .await
+        .expect("claim")
+        .expect("job");
+    let lease_a = claimed.lease_token.expect("lease_a");
+
+    // Another worker reclaims and takes lease_b before organize runs.
+    sqlx::query("UPDATE jobs SET lease_token = $1 WHERE id = $2")
+        .bind(Uuid::new_v4())
+        .bind(job_id)
+        .execute(&app.pool)
+        .await
+        .expect("overwrite lease");
+
+    let (_tx, rx) = tokio::sync::watch::channel(false);
+    let stale_ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: Some(JobLease {
+            job_id,
+            lease_token: lease_a,
+            lost: rx,
+        }),
+    };
+
+    BookOrganizeJob {
+        book_id: book_id.to_string(),
+        user_id: Some(admin.id),
+    }
+    .handle(&stale_ctx)
+    .await
+    .expect("stale handle returns Ok(()) without publishing");
+
+    assert_eq!(
+        std::fs::read_dir(&app.library_dir).expect("read library_dir").count(),
+        0,
+        "stale worker must not write any files into library_dir"
+    );
+    let storage_path: Option<String> = sqlx::query_scalar("SELECT storage_path FROM book_files WHERE book_id = $1")
+        .bind(book_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("query storage_path");
+    assert!(storage_path.is_none());
+}
+
+#[sqlx::test]
+async fn watcher_reconciliation_does_not_resubmit_skipped_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let _admin = app.create_admin().await;
+
+    let valid_bytes = minimal_test_epub("Original", "Author");
+    let orig_path = app.inbox_dir.join("original.epub");
+    std::fs::write(&orig_path, &valid_bytes).expect("write original");
+
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    BookDetectedJob {
+        file_path: orig_path.to_string_lossy().to_string(),
+    }
+    .handle(&ctx)
+    .await
+    .expect("ingest original");
+
+    // Clear any downstream parse job so we only observe book-detected queue behavior.
+    sqlx::query("DELETE FROM jobs")
+        .execute(&app.pool)
+        .await
+        .expect("clear jobs");
+
+    let corrupt_path = app.inbox_dir.join("corrupt.epub");
+    std::fs::write(&corrupt_path, b"not-a-valid-epub").expect("write corrupt");
+
+    let dup_path = app.inbox_dir.join("duplicate.epub");
+    std::fs::write(&dup_path, &valid_bytes).expect("write duplicate");
+
+    let mut reconciler = InboxReconciler::default();
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    let worker = Worker::new(ctx);
+    let queues = vec!["book-detected".to_owned()];
+    while worker.process_one(&queues).await.expect("process detected") {}
+
+    assert!(corrupt_path.exists());
+    assert!(dup_path.exists());
+
+    // Subsequent reconciliations must NOT re-enqueue unchanged skipped files.
+    for _ in 0..2 {
+        reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+        reconciler
+            .flush_ready(&app.state.queue, tokio::time::Instant::now())
+            .await;
+    }
+
+    let queued_count: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
+        .fetch_one(&app.pool)
+        .await
+        .expect("count jobs");
+    assert_eq!(queued_count, 0, "skipped files must not be resubmitted");
+
+    // Replacing corrupt.epub with a new valid EPUB changes its fingerprint and must enqueue once.
+    let new_bytes = minimal_test_epub("Replacement Valid Book", "New Author");
+    std::fs::write(&corrupt_path, &new_bytes).expect("overwrite corrupt with valid");
+
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    let queued_after_change: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
+        .fetch_one(&app.pool)
+        .await
+        .expect("count jobs after change");
+    assert_eq!(queued_after_change, 1, "modified file must be enqueued once");
+
+    while worker.process_one(&queues).await.expect("process new detected") {}
+    let book_files_count: i64 = sqlx::query_scalar("SELECT count(*) FROM book_files")
+        .fetch_one(&app.pool)
+        .await
+        .expect("count book_files");
+    assert_eq!(book_files_count, 2);
+}
+
+#[sqlx::test]
+async fn reclaim_stale_reservations_skips_locked_jobs(pool: PgPool) {
+    let app = TestApp::new(pool);
+
+    let locked_job_id: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs (queue, job_type, payload, reserved_at, lease_token)
+         VALUES ('default', 'progress_history_cleanup', '{}'::jsonb, now() - interval '10 minutes', $1)
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .fetch_one(&app.pool)
+    .await
+    .expect("insert locked stale job");
+
+    let unlocked_job_id: i64 = sqlx::query_scalar(
+        "INSERT INTO jobs (queue, job_type, payload, reserved_at, lease_token)
+         VALUES ('default', 'progress_history_cleanup', '{}'::jsonb, now() - interval '10 minutes', $1)
+         RETURNING id",
+    )
+    .bind(Uuid::new_v4())
+    .fetch_one(&app.pool)
+    .await
+    .expect("insert unlocked stale job");
+
+    let mut lock_tx = app.pool.begin().await.expect("begin lock tx");
+    sqlx::query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(locked_job_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .expect("lock job row");
+
+    let reclaimed = tokio::time::timeout(
+        Duration::from_secs(1),
+        app.state.queue.reclaim_stale_reservations(Duration::from_secs(300)),
+    )
+    .await
+    .expect("reaper must not block on locked row")
+    .expect("reclaim succeeds");
+    assert_eq!(reclaimed, 1, "reaper must reclaim the unlocked stale job");
+
+    let unlocked_reserved: bool = sqlx::query_scalar("SELECT reserved_at IS NOT NULL FROM jobs WHERE id = $1")
+        .bind(unlocked_job_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("query unlocked job");
+    assert!(!unlocked_reserved);
+
+    lock_tx.rollback().await.expect("rollback lock tx");
+
+    let reclaimed_after = app
+        .state
+        .queue
+        .reclaim_stale_reservations(Duration::from_secs(300))
+        .await
+        .expect("reclaim previously locked job");
+    assert_eq!(reclaimed_after, 1);
+}
+
+#[sqlx::test]
+async fn watcher_retries_replacement_epub_when_dedup_key_held_by_in_flight_job(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let _admin = app.create_admin().await;
+
+    let epub_path = app.inbox_dir.join("replaceable.epub");
+    std::fs::write(&epub_path, b"corrupt-v1").expect("write corrupt v1");
+
+    let mut reconciler = InboxReconciler::default();
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    let worker = Worker::new(JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    });
+    let queues = vec!["book-detected".to_owned()];
+
+    // Simulate an in-flight worker claiming the old job (holding the dedup_key).
+    let old_job = worker
+        .claim_next(&queues)
+        .await
+        .expect("claim old")
+        .expect("old job exists");
+    let old_lease = old_job.lease_token.expect("old lease");
+
+    // Replacement valid EPUB arrives at the exact same path while old_job is running.
+    std::fs::write(&epub_path, minimal_test_epub("Replaced Book", "Author")).expect("write replacement epub");
+    let t_replace = tokio::time::Instant::now();
+    reconciler.mark_event(epub_path.clone(), t_replace);
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler.flush_ready(&app.state.queue, t_replace).await;
+
+    // Old job finishes (skipping the old corrupt bytes) and releases the dedup_key.
+    assert!(Worker::complete_job(&app.pool, old_job.id, old_lease).await.unwrap());
+    let book_files_before: i64 = sqlx::query_scalar("SELECT count(*) FROM book_files")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(book_files_before, 0);
+
+    // After the retry delay, flush_ready must enqueue the replacement EPUB instead of suppressing it.
+    let t1 = t_replace + Duration::from_secs(2);
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler.flush_ready(&app.state.queue, t1).await;
+
+    let queued: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        queued, 1,
+        "replacement EPUB must be enqueued after old job releases dedup_key"
+    );
+
+    while worker.process_one(&queues).await.expect("process replacement") {}
+    let book_files_after: i64 = sqlx::query_scalar("SELECT count(*) FROM book_files")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(book_files_after, 1, "replacement EPUB must be ingested");
 }

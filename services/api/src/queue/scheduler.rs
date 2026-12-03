@@ -4,10 +4,10 @@ use std::time::Duration;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use cron::Schedule;
 use serde_json::json;
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use crate::error::AppResult;
-use crate::queue::QueueClient;
+use crate::queue::{QueueClient, wait_for_shutdown};
 
 struct ScheduledTask {
     name: &'static str,
@@ -43,7 +43,7 @@ const TASKS: &[ScheduledTask] = &[
     },
 ];
 
-pub async fn claim_slot(pool: &PgPool, task: &str, slot_at: DateTime<Utc>) -> AppResult<bool> {
+pub async fn claim_slot_tx(tx: &mut Transaction<'_, Postgres>, task: &str, slot_at: DateTime<Utc>) -> AppResult<bool> {
     let res = sqlx::query(
         "INSERT INTO scheduled_runs (task, slot_at)
          VALUES ($1, $2)
@@ -51,63 +51,63 @@ pub async fn claim_slot(pool: &PgPool, task: &str, slot_at: DateTime<Utc>) -> Ap
     )
     .bind(task)
     .bind(slot_at)
-    .execute(pool)
+    .execute(&mut **tx)
     .await?;
     Ok(res.rows_affected() > 0)
 }
 
-async fn execute_task(pool: &PgPool, queue: &QueueClient, task: &str) -> AppResult<()> {
+async fn execute_task_tx(tx: &mut Transaction<'_, Postgres>, task: &str) -> AppResult<()> {
     match task {
         "hardcover_sync" => {
-            queue
-                .enqueue(
-                    "hardcover-sync",
-                    "hardcover_sync",
-                    json!({ "user_id": null }),
-                    Some("hardcover_sync:scheduled"),
-                    3,
-                )
-                .await?;
+            QueueClient::enqueue_tx(
+                tx,
+                "hardcover-sync",
+                "hardcover_sync",
+                json!({ "user_id": null }),
+                Some("hardcover_sync:scheduled"),
+                3,
+            )
+            .await?;
         }
         "progress_history_cleanup" => {
-            queue
-                .enqueue(
-                    "db-maintenance",
-                    "progress_history_cleanup",
-                    json!({}),
-                    Some("progress_history_cleanup"),
-                    3,
-                )
-                .await?;
+            QueueClient::enqueue_tx(
+                tx,
+                "db-maintenance",
+                "progress_history_cleanup",
+                json!({}),
+                Some("progress_history_cleanup"),
+                3,
+            )
+            .await?;
         }
         "cleanup_stale_inbox" => {
-            queue
-                .enqueue(
-                    "db-maintenance",
-                    "cleanup_stale_inbox",
-                    json!({}),
-                    Some("cleanup_stale_inbox"),
-                    3,
-                )
-                .await?;
+            QueueClient::enqueue_tx(
+                tx,
+                "db-maintenance",
+                "cleanup_stale_inbox",
+                json!({}),
+                Some("cleanup_stale_inbox"),
+                3,
+            )
+            .await?;
         }
         "cleanup_orphaned_files" => {
-            queue
-                .enqueue(
-                    "db-maintenance",
-                    "cleanup_orphaned_files",
-                    json!({}),
-                    Some("cleanup_orphaned_files"),
-                    3,
-                )
-                .await?;
+            QueueClient::enqueue_tx(
+                tx,
+                "db-maintenance",
+                "cleanup_orphaned_files",
+                json!({}),
+                Some("cleanup_orphaned_files"),
+                3,
+            )
+            .await?;
         }
         "hourly_maintenance" => {
             sqlx::query("DELETE FROM failed_jobs WHERE failed_at < now() - interval '168 hours'")
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
             sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
-                .execute(pool)
+                .execute(&mut **tx)
                 .await?;
         }
         _ => {}
@@ -115,10 +115,10 @@ async fn execute_task(pool: &PgPool, queue: &QueueClient, task: &str) -> AppResu
     Ok(())
 }
 
-/// Evaluate all cron tasks within `[now - lookback, now]`, claiming each slot at most once.
+/// Evaluate all cron tasks within `[now - lookback, now]`, claiming and enqueueing each slot atomically.
 pub async fn tick_window(
     pool: &PgPool,
-    queue: &QueueClient,
+    _queue: &QueueClient,
     now: DateTime<Utc>,
     daily_catch_up: bool,
 ) -> AppResult<usize> {
@@ -137,9 +137,13 @@ pub async fn tick_window(
             if slot > now {
                 break;
             }
-            if claim_slot(pool, task.name, slot).await? {
-                execute_task(pool, queue, task.name).await?;
+            let mut tx = pool.begin().await?;
+            if claim_slot_tx(&mut tx, task.name, slot).await? {
+                execute_task_tx(&mut tx, task.name).await?;
+                tx.commit().await?;
                 executed += 1;
+            } else {
+                tx.rollback().await?;
             }
         }
     }
@@ -147,9 +151,11 @@ pub async fn tick_window(
     Ok(executed)
 }
 
-pub async fn run(pool: PgPool, queue: QueueClient) -> AppResult<()> {
+pub async fn run(pool: PgPool, queue: QueueClient, mut shutdown: tokio::sync::watch::Receiver<bool>) -> AppResult<()> {
     tracing::info!("Starting Libris UTC scheduler");
-    if let Err(err) = tick_window(&pool, &queue, Utc::now(), true).await {
+    if !*shutdown.borrow()
+        && let Err(err) = tick_window(&pool, &queue, Utc::now(), true).await
+    {
         tracing::warn!(error = %err, "Scheduler startup catch-up failed");
     }
 
@@ -157,8 +163,12 @@ pub async fn run(pool: PgPool, queue: QueueClient) -> AppResult<()> {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        if *shutdown.borrow() {
+            tracing::info!("Scheduler shutting down");
+            break;
+        }
         tokio::select! {
-            _ = tokio::signal::ctrl_c() => {
+            _ = wait_for_shutdown(&mut shutdown) => {
                 tracing::info!("Scheduler shutting down");
                 break;
             }

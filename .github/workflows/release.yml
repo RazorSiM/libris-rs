@@ -2,11 +2,14 @@ name: Release
 
 on:
   push:
-    branches: [main]
     tags:
       - "v*"
   workflow_dispatch:
     inputs:
+      tag:
+        description: "Optional release tag override (defaults to v<api_version>)"
+        type: string
+        default: ""
       force_publish:
         description: "Force publish even if the image tag already exists in GHCR"
         type: boolean
@@ -21,9 +24,16 @@ permissions:
   packages: write
 
 jobs:
-  publish:
-    name: Build & Publish Unified Image
+  prepare:
+    name: Prepare Release Metadata
     runs-on: ubuntu-latest
+    outputs:
+      api_version: ${{ steps.meta.outputs.api_version }}
+      web_version: ${{ steps.meta.outputs.web_version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      image: ${{ steps.meta.outputs.image }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      should_publish: ${{ steps.check.outputs.should_publish }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,10 +50,13 @@ jobs:
             exit 1
           fi
 
+          INPUT_TAG="${{ inputs.tag || '' }}"
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             TAG="${GITHUB_REF_NAME}"
+          elif [ -n "$INPUT_TAG" ]; then
+            TAG="$INPUT_TAG"
           else
-            TAG="v${API_VERSION}-web${WEB_VERSION}"
+            TAG="v${API_VERSION}"
           fi
 
           IMAGE="ghcr.io/$(echo "${GITHUB_REPOSITORY}" | tr '[:upper:]' '[:lower:]')"
@@ -82,41 +95,110 @@ jobs:
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Set up QEMU
-        if: steps.check.outputs.should_publish == 'true'
-        uses: docker/setup-qemu-action@v3
+  build:
+    name: Build (${{ matrix.platform }})
+    needs: prepare
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@v4
 
       - name: Set up Docker Buildx
-        if: steps.check.outputs.should_publish == 'true'
         uses: docker/setup-buildx-action@v3
 
-      - name: Build and push unified Docker image
-        if: steps.check.outputs.should_publish == 'true'
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push platform image by digest
+        id: build
         uses: docker/build-push-action@v6
         with:
           context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: |
-            ${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.tag }}
-            ${{ steps.meta.outputs.image }}:sha-${{ steps.meta.outputs.short_sha }}
-            ${{ steps.meta.outputs.image }}:latest
+          platforms: ${{ matrix.platform }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
-            org.opencontainers.image.version=${{ steps.meta.outputs.tag }}
+            org.opencontainers.image.version=${{ needs.prepare.outputs.tag }}
             org.opencontainers.image.revision=${{ github.sha }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          outputs: type=image,name=${{ needs.prepare.outputs.image }},push-by-digest=true,name-canonical=true,push=true
+          cache-from: type=gha,scope=${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.arch }}
+
+      - name: Export image digest artifact
+        run: |
+          mkdir -p /tmp/digests
+          DIGEST="${{ steps.build.outputs.digest }}"
+          echo -n "${DIGEST}" > "/tmp/digests/${DIGEST#sha256:}"
+
+      - name: Upload digest artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge Manifests & Publish Release
+    needs: [prepare, build]
+    if: always() && needs.prepare.outputs.should_publish == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: digests-*
+          path: /tmp/digests
+          merge-multiple: true
+
+      - name: Create and push multi-arch manifest list
+        run: |
+          IMAGE="${{ needs.prepare.outputs.image }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          SHORT_SHA="${{ needs.prepare.outputs.short_sha }}"
+          SOURCES=$(printf "${IMAGE}@sha256:%s " $(ls /tmp/digests))
+          docker buildx imagetools create \
+            -t "${IMAGE}:${TAG}" \
+            -t "${IMAGE}:sha-${SHORT_SHA}" \
+            -t "${IMAGE}:latest" \
+            ${SOURCES}
+          docker buildx imagetools inspect "${IMAGE}:${TAG}"
 
       - name: Create GitHub Release
-        if: steps.check.outputs.should_publish == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          TAG="${{ steps.meta.outputs.tag }}"
-          API_VERSION="${{ steps.meta.outputs.api_version }}"
-          WEB_VERSION="${{ steps.meta.outputs.web_version }}"
-          IMAGE="${{ steps.meta.outputs.image }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
+          API_VERSION="${{ needs.prepare.outputs.api_version }}"
+          WEB_VERSION="${{ needs.prepare.outputs.web_version }}"
+          IMAGE="${{ needs.prepare.outputs.image }}"
 
           if gh release view "$TAG" >/dev/null 2>&1; then
             echo "Release $TAG already exists — skipping"
@@ -142,15 +224,11 @@ docker pull ${IMAGE}:${TAG}
 
       - name: Write summary
         run: |
-          IMAGE="${{ steps.meta.outputs.image }}"
-          TAG="${{ steps.meta.outputs.tag }}"
+          IMAGE="${{ needs.prepare.outputs.image }}"
+          TAG="${{ needs.prepare.outputs.tag }}"
           echo "### Libris Release" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "- **Tag**: \`${TAG}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **API Version**: \`${{ steps.meta.outputs.api_version }}\`" >> "$GITHUB_STEP_SUMMARY"
-          echo "- **Web Version**: \`${{ steps.meta.outputs.web_version }}\`" >> "$GITHUB_STEP_SUMMARY"
-          if [ "${{ steps.check.outputs.should_publish }}" = "true" ]; then
-            echo "- **Published**: \`${IMAGE}:${TAG}\`, \`${IMAGE}:latest\`" >> "$GITHUB_STEP_SUMMARY"
-          else
-            echo "- **Status**: Skipped (\`${IMAGE}:${TAG}\` already exists)" >> "$GITHUB_STEP_SUMMARY"
-          fi
+          echo "- **API Version**: \`${{ needs.prepare.outputs.api_version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Web Version**: \`${{ needs.prepare.outputs.web_version }}\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Published**: \`${IMAGE}:${TAG}\`, \`${IMAGE}:latest\`" >> "$GITHUB_STEP_SUMMARY"

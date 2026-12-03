@@ -94,7 +94,7 @@ impl BookFetchMetadataJob {
             sqlx::query(
                 "UPDATE books
                  SET status = 'review', possible_duplicate_of = $1, updated_at = now()
-                 WHERE id = $2",
+                 WHERE id = $2 AND status = 'inbox'",
             )
             .bind(dup_id)
             .bind(book_uuid)

@@ -1,6 +1,7 @@
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use sqlx::FromRow;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, FromRow, Serialize)]
 pub struct JobRow {
@@ -13,6 +14,7 @@ pub struct JobRow {
     pub max_attempts: i32,
     pub available_at: DateTime<Utc>,
     pub reserved_at: Option<DateTime<Utc>>,
+    pub lease_token: Option<Uuid>,
     pub created_at: DateTime<Utc>,
 }
 

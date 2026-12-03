@@ -7,7 +7,7 @@ use uuid::Uuid;
 use crate::domain::epub::{compute_sha256, is_valid_epub};
 use crate::domain::paths::assert_path_within_root;
 use crate::error::{AppError, AppResult};
-use crate::queue::JobContext;
+use crate::queue::{JobContext, QueueClient};
 use crate::realtime::{self, RealtimeEvent};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +117,21 @@ impl BookDetectedJob {
         .execute(&mut *tx)
         .await?;
 
+        let dedup = format!("book_parse_file:{book_id}:{checksum}");
+        QueueClient::enqueue_tx(
+            &mut tx,
+            "book-parse-file",
+            "book_parse_file",
+            json!({
+                "book_id": book_id.to_string(),
+                "file_path": canonical_str,
+                "user_id": owner_id,
+            }),
+            Some(&dedup),
+            3,
+        )
+        .await?;
+
         tx.commit().await?;
 
         realtime::publish(
@@ -127,35 +142,6 @@ impl BookDetectedJob {
             },
         )
         .await;
-
-        let dedup = format!("book_parse_file:{book_id}:{checksum}");
-        if let Err(err) = ctx
-            .queue
-            .enqueue(
-                "book-parse-file",
-                "book_parse_file",
-                json!({
-                    "book_id": book_id.to_string(),
-                    "file_path": canonical_str,
-                    "user_id": owner_id,
-                }),
-                Some(&dedup),
-                3,
-            )
-            .await
-        {
-            realtime::publish(
-                &ctx.pool,
-                &RealtimeEvent::JobFailed {
-                    user_id: owner_id,
-                    book_id: book_id.to_string(),
-                    queue: "book-parse-file".to_owned(),
-                    error: err.to_string(),
-                },
-            )
-            .await;
-            return Err(err);
-        }
 
         Ok(())
     }

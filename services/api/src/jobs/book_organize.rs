@@ -1,16 +1,151 @@
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{PgPool, Row};
 use uuid::Uuid;
 
 use crate::cache::RouteCache;
 use crate::domain::epub::{NormalizedMetadata, compute_partial_md5, embed_metadata};
-use crate::domain::paths::{assert_path_within_root, next_available_path, organized_book_dir};
+use crate::domain::paths::{assert_path_within_root, organized_book_dir, publish_file_no_overwrite, sanitize_filename};
 use crate::domain::ssrf::fetch_cover_image;
 use crate::error::{AppError, AppResult};
 use crate::queue::JobContext;
 use crate::realtime::{self, RealtimeEvent};
+
+const MAX_ORGANIZE_ATTEMPTS: usize = 3;
+
+struct TempCleanup(Option<PathBuf>);
+
+impl Drop for TempCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(&path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct PublishGateState {
+    cancelled: bool,
+    committed: bool,
+    published_paths: Vec<PathBuf>,
+}
+
+struct PublishRollbackGuard {
+    state: Arc<Mutex<PublishGateState>>,
+}
+
+impl PublishRollbackGuard {
+    fn new() -> (Self, Arc<Mutex<PublishGateState>>) {
+        let state = Arc::new(Mutex::new(PublishGateState::default()));
+        (
+            Self {
+                state: Arc::clone(&state),
+            },
+            state,
+        )
+    }
+
+    /// Disarms automatic deletion on drop and returns the published paths so
+    /// commit failure can reconcile against PostgreSQL instead of blindly deleting.
+    fn take_for_commit(&self) -> Vec<PathBuf> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.committed = true;
+        std::mem::take(&mut guard.published_paths)
+    }
+}
+
+impl Drop for PublishRollbackGuard {
+    fn drop(&mut self) {
+        let paths = {
+            let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.cancelled = true;
+            if guard.committed {
+                Vec::new()
+            } else {
+                std::mem::take(&mut guard.published_paths)
+            }
+        };
+        for path in paths {
+            let _ = std::fs::remove_file(&path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    }
+}
+
+/// Reconciles published files after an uncertain `tx.commit()` error.
+///
+/// Only removes a path if PostgreSQL is reachable and confirms that neither
+/// `book_files.storage_path` nor `books.cover_path` references it. If the
+/// database query fails, all files are preserved on disk.
+pub async fn reconcile_uncertain_commit(pool: &PgPool, book_uuid: Uuid, file_id: Uuid, published_paths: &[PathBuf]) {
+    if published_paths.is_empty() {
+        return;
+    }
+
+    let row = sqlx::query(
+        "SELECT
+            (SELECT storage_path FROM book_files WHERE id = $1 LIMIT 1) AS storage_path,
+            (SELECT cover_path FROM books WHERE id = $2 LIMIT 1) AS cover_path",
+    )
+    .bind(file_id)
+    .bind(book_uuid)
+    .fetch_one(pool)
+    .await;
+
+    let Ok(row) = row else {
+        tracing::warn!(
+            book_id = %book_uuid,
+            "Preserving published files after uncertain commit because database reconciliation failed"
+        );
+        return;
+    };
+
+    let db_storage: Option<String> = row.try_get("storage_path").ok().flatten();
+    let db_cover: Option<String> = row.try_get("cover_path").ok().flatten();
+
+    let to_remove: Vec<PathBuf> = published_paths
+        .iter()
+        .filter(|path| {
+            let s = path.to_string_lossy();
+            db_storage.as_deref() != Some(s.as_ref()) && db_cover.as_deref() != Some(s.as_ref())
+        })
+        .cloned()
+        .collect();
+
+    if to_remove.is_empty() {
+        return;
+    }
+
+    let _ = tokio::task::spawn_blocking(move || {
+        for path in to_remove {
+            let _ = std::fs::remove_file(&path);
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::remove_dir(parent);
+            }
+        }
+    })
+    .await;
+}
+
+struct StagedOrganize {
+    canonical_dest_dir: PathBuf,
+    base: String,
+    tmp_epub: PathBuf,
+    tmp_epub_guard: TempCleanup,
+    content_hash: String,
+    file_size: i64,
+    tmp_cover: Option<(PathBuf, String, TempCleanup)>,
+    valid_existing_storage: Option<PathBuf>,
+    valid_existing_cover: Option<PathBuf>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BookOrganizeJob {
@@ -21,69 +156,23 @@ pub struct BookOrganizeJob {
 
 impl BookOrganizeJob {
     pub async fn handle(self, ctx: &JobContext) -> AppResult<()> {
+        if ctx.is_lease_lost() || !ctx.is_lease_valid_in_db().await? {
+            return Ok(());
+        }
+
         let book_uuid = Uuid::parse_str(&self.book_id).map_err(|e| AppError::msg(format!("Invalid book_id: {e}")))?;
 
-        let row = sqlx::query(
-            "SELECT id, title, author, isbn_10, isbn_13, publisher, published_year,
-                    language, description, cover_url, cover_path, page_count,
-                    series, series_index, genres, tags,
-                    hardcover_book_id, hardcover_edition_id, created_by
-             FROM books WHERE id = $1 LIMIT 1",
-        )
-        .bind(book_uuid)
-        .fetch_optional(&ctx.pool)
-        .await?;
+        let initial_cover_row = sqlx::query("SELECT cover_url FROM books WHERE id = $1 LIMIT 1")
+            .bind(book_uuid)
+            .fetch_optional(&ctx.pool)
+            .await?;
 
-        let Some(row) = row else {
+        let Some(initial_cover_row) = initial_cover_row else {
             return Ok(());
         };
+        let initial_cover_url: Option<String> = initial_cover_row.try_get("cover_url")?;
 
-        let owner_id: i64 = row.try_get("created_by")?;
-        let title: Option<String> = row.try_get("title")?;
-        let author: Option<String> = row.try_get("author")?;
-        let cover_url: Option<String> = row.try_get("cover_url")?;
-        let existing_cover_path: Option<String> = row.try_get("cover_path")?;
-
-        let meta = NormalizedMetadata {
-            title: title.clone(),
-            author: author.clone(),
-            isbn_10: row.try_get("isbn_10")?,
-            isbn_13: row.try_get("isbn_13")?,
-            publisher: row.try_get("publisher")?,
-            published_year: row.try_get("published_year")?,
-            language: row.try_get("language")?,
-            description: row.try_get("description")?,
-            cover_url: cover_url.clone(),
-            page_count: row.try_get("page_count")?,
-            series: row.try_get("series")?,
-            series_index: row.try_get("series_index")?,
-            genres: row.try_get("genres")?,
-            tags: row.try_get("tags")?,
-            hardcover_book_id: row.try_get("hardcover_book_id")?,
-            hardcover_edition_id: row.try_get("hardcover_edition_id")?,
-        };
-
-        let file_row = sqlx::query(
-            "SELECT id, storage_path, inbox_path FROM book_files
-             WHERE book_id = $1 ORDER BY created_at ASC LIMIT 1",
-        )
-        .bind(book_uuid)
-        .fetch_optional(&ctx.pool)
-        .await?;
-
-        let Some(file_row) = file_row else {
-            return Err(AppError::msg("Book has no associated file"));
-        };
-        let file_id: Uuid = file_row.try_get("id")?;
-        let storage_path: Option<String> = file_row.try_get("storage_path")?;
-        let inbox_path: Option<String> = file_row.try_get("inbox_path")?;
-
-        let source_path = storage_path
-            .clone()
-            .or_else(|| inbox_path.clone())
-            .ok_or_else(|| AppError::msg("Book file has neither storage_path nor inbox_path"))?;
-
-        let downloaded_cover = match cover_url.as_deref() {
+        let downloaded_cover = match initial_cover_url.as_deref() {
             Some(url) => match fetch_cover_image(url, &ctx.config.cover_fetch_allowlist).await {
                 Ok(res) => Some(res),
                 Err(err) => {
@@ -94,16 +183,87 @@ impl BookOrganizeJob {
             None => None,
         };
 
-        let book_id_clone = self.book_id.clone();
-        let lib_path = ctx.config.library_path.clone();
-        let inb_path = ctx.config.inbox_path.clone();
-        let title_clone = title.clone();
-        let author_clone = author.clone();
-        let existing_storage_clone = storage_path.clone();
-        let existing_cover_clone = existing_cover_path.clone();
+        if ctx.is_lease_lost() || !ctx.is_lease_valid_in_db().await? {
+            return Ok(());
+        }
 
-        let (dest_epub, content_hash, file_size, final_cover_path, old_storage_to_remove) =
-            tokio::task::spawn_blocking(move || -> AppResult<_> {
+        for attempt in 0..MAX_ORGANIZE_ATTEMPTS {
+            // Phase 1: Read snapshot and stage files outside any DB transaction/lock.
+            let row = sqlx::query(
+                "SELECT id, title, author, isbn_10, isbn_13, publisher, published_year,
+                        language, description, cover_url, cover_path, page_count,
+                        series, series_index, genres, tags,
+                        hardcover_book_id, hardcover_edition_id, created_by, updated_at
+                 FROM books WHERE id = $1 LIMIT 1",
+            )
+            .bind(book_uuid)
+            .fetch_optional(&ctx.pool)
+            .await?;
+
+            let Some(row) = row else {
+                return Ok(());
+            };
+
+            let owner_id: i64 = row.try_get("created_by")?;
+            let snapshot_updated_at: DateTime<Utc> = row.try_get("updated_at")?;
+            let title: Option<String> = row.try_get("title")?;
+            let author: Option<String> = row.try_get("author")?;
+            let cover_url: Option<String> = row.try_get("cover_url")?;
+            let snapshot_cover_path: Option<String> = row.try_get("cover_path")?;
+
+            let meta = NormalizedMetadata {
+                title: title.clone(),
+                author: author.clone(),
+                isbn_10: row.try_get("isbn_10")?,
+                isbn_13: row.try_get("isbn_13")?,
+                publisher: row.try_get("publisher")?,
+                published_year: row.try_get("published_year")?,
+                language: row.try_get("language")?,
+                description: row.try_get("description")?,
+                cover_url,
+                page_count: row.try_get("page_count")?,
+                series: row.try_get("series")?,
+                series_index: row.try_get("series_index")?,
+                genres: row.try_get("genres")?,
+                tags: row.try_get("tags")?,
+                hardcover_book_id: row.try_get("hardcover_book_id")?,
+                hardcover_edition_id: row.try_get("hardcover_edition_id")?,
+            };
+
+            let file_row = sqlx::query(
+                "SELECT id, storage_path, inbox_path FROM book_files
+                 WHERE book_id = $1 ORDER BY created_at ASC LIMIT 1",
+            )
+            .bind(book_uuid)
+            .fetch_optional(&ctx.pool)
+            .await?;
+
+            let Some(file_row) = file_row else {
+                return Err(AppError::msg("Book has no associated file"));
+            };
+            let file_id: Uuid = file_row.try_get("id")?;
+            let snapshot_storage_path: Option<String> = file_row.try_get("storage_path")?;
+            let snapshot_inbox_path: Option<String> = file_row.try_get("inbox_path")?;
+
+            let source_path = snapshot_storage_path
+                .clone()
+                .or_else(|| snapshot_inbox_path.clone())
+                .ok_or_else(|| AppError::msg("Book file has neither storage_path nor inbox_path"))?;
+
+            if ctx.is_lease_lost() || !ctx.is_lease_valid_in_db().await? {
+                return Ok(());
+            }
+
+            let book_id_clone = self.book_id.clone();
+            let lib_path = ctx.config.library_path.clone();
+            let inb_path = ctx.config.inbox_path.clone();
+            let title_clone = title.clone();
+            let author_clone = author.clone();
+            let existing_storage_clone = snapshot_storage_path.clone();
+            let existing_cover_clone = snapshot_cover_path.clone();
+            let downloaded_cover_clone = downloaded_cover.clone();
+
+            let staged = tokio::task::spawn_blocking(move || -> AppResult<StagedOrganize> {
                 let library_root = Path::new(&lib_path);
                 let inbox_root = Path::new(&inb_path);
                 std::fs::create_dir_all(library_root)?;
@@ -120,113 +280,258 @@ impl BookOrganizeJob {
                 std::fs::create_dir_all(&dest_dir)?;
                 let canonical_dest_dir = std::fs::canonicalize(&dest_dir)?;
 
-                let mut old_storage_to_remove: Option<PathBuf> = None;
-                let dest_epub = if let Some(existing_storage) = &existing_storage_clone
-                    && let Ok(valid_existing) = assert_path_within_root(library_root, Path::new(existing_storage))
-                {
-                    if valid_existing.parent() == Some(canonical_dest_dir.as_path()) {
-                        valid_existing
-                    } else {
-                        let target =
-                            next_available_path(&canonical_dest_dir, title_clone.as_deref().unwrap_or("book"), "epub");
-                        std::fs::copy(&valid_existing, &target)?;
-                        old_storage_to_remove = Some(valid_existing);
-                        target
-                    }
-                } else {
-                    let target =
-                        next_available_path(&canonical_dest_dir, title_clone.as_deref().unwrap_or("book"), "epub");
-                    std::fs::copy(&valid_source, &target)?;
-                    target
-                };
+                let base = sanitize_filename(title_clone.as_deref().unwrap_or("book"));
+                let valid_existing_storage = existing_storage_clone
+                    .as_deref()
+                    .and_then(|p| assert_path_within_root(library_root, Path::new(p)).ok());
+                let source_for_copy = valid_existing_storage.clone().unwrap_or(valid_source);
 
-                if let Err(err) = embed_metadata(&dest_epub, &meta) {
-                    tracing::warn!("Failed to embed EPUB metadata into {}: {err}", dest_epub.display());
+                let tmp_epub = canonical_dest_dir.join(format!(".organize-{}.tmp", Uuid::new_v4()));
+                let tmp_epub_guard = TempCleanup(Some(tmp_epub.clone()));
+                std::fs::copy(&source_for_copy, &tmp_epub)?;
+                if let Err(err) = embed_metadata(&tmp_epub, &meta) {
+                    tracing::warn!("Failed to embed EPUB metadata into {}: {err}", tmp_epub.display());
                 }
-                let content_hash = compute_partial_md5(&dest_epub)?;
-                let file_size = std::fs::metadata(&dest_epub)?.len() as i64;
+                let content_hash = compute_partial_md5(&tmp_epub)?;
+                let file_size = std::fs::metadata(&tmp_epub)?.len() as i64;
 
-                let mut final_cover_path = existing_cover_clone.clone();
-                if let Some((bytes, ext)) = downloaded_cover {
-                    let dest_cover = canonical_dest_dir.join(format!("cover.{ext}"));
-                    std::fs::write(&dest_cover, bytes)?;
-                    final_cover_path = Some(dest_cover.to_string_lossy().to_string());
-                } else if let Some(old_cover) = &existing_cover_clone
-                    && let Ok(valid_old_cover) = assert_path_within_root(library_root, Path::new(old_cover))
-                        .or_else(|_| assert_path_within_root(inbox_root, Path::new(old_cover)))
+                let valid_existing_cover = existing_cover_clone.as_deref().and_then(|p| {
+                    assert_path_within_root(library_root, Path::new(p))
+                        .or_else(|_| assert_path_within_root(inbox_root, Path::new(p)))
+                        .ok()
+                });
+
+                let mut tmp_cover = None;
+                if let Some((bytes, ext)) = downloaded_cover_clone {
+                    let p = canonical_dest_dir.join(format!(".cover-{}.tmp", Uuid::new_v4()));
+                    let guard = TempCleanup(Some(p.clone()));
+                    std::fs::write(&p, bytes)?;
+                    tmp_cover = Some((p, ext.to_owned(), guard));
+                } else if let Some(valid_old_cover) = &valid_existing_cover
                     && !valid_old_cover.starts_with(&canonical_dest_dir)
                 {
-                    let ext = valid_old_cover.extension().and_then(|s| s.to_str()).unwrap_or("jpg");
-                    let dest_cover = canonical_dest_dir.join(format!("cover.{ext}"));
-                    if std::fs::copy(&valid_old_cover, &dest_cover).is_ok() {
-                        let _ = std::fs::remove_file(&valid_old_cover);
-                        final_cover_path = Some(dest_cover.to_string_lossy().to_string());
+                    let ext = valid_old_cover
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("jpg")
+                        .to_owned();
+                    let p = canonical_dest_dir.join(format!(".cover-{}.tmp", Uuid::new_v4()));
+                    let guard = TempCleanup(Some(p.clone()));
+                    if std::fs::copy(valid_old_cover, &p).is_ok() {
+                        tmp_cover = Some((p, ext.to_owned(), guard));
                     }
                 }
 
-                Ok((
-                    dest_epub,
+                Ok(StagedOrganize {
+                    canonical_dest_dir,
+                    base,
+                    tmp_epub,
+                    tmp_epub_guard,
                     content_hash,
                     file_size,
-                    final_cover_path,
-                    old_storage_to_remove,
-                ))
+                    tmp_cover,
+                    valid_existing_storage,
+                    valid_existing_cover,
+                })
             })
             .await
-            .map_err(|e| AppError::msg(format!("Organize task panicked: {e}")))??;
+            .map_err(|e| AppError::msg(format!("Organize staging task panicked: {e}")))??;
 
-        let dest_epub_str = dest_epub.to_string_lossy().to_string();
-        let mut tx = ctx.pool.begin().await?;
-        sqlx::query(
-            "UPDATE book_files
-             SET storage_path = $1, inbox_path = NULL, content_hash = $2, file_size = $3, updated_at = now()
-             WHERE id = $4",
-        )
-        .bind(&dest_epub_str)
-        .bind(&content_hash)
-        .bind(file_size)
-        .bind(file_id)
-        .execute(&mut *tx)
-        .await?;
+            // Phase 2: Short finalization transaction (advisory lock + lease verify + instant publish + DB update).
+            let mut tx = ctx.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                .bind(book_uuid.to_string())
+                .execute(&mut *tx)
+                .await?;
 
-        sqlx::query(
-            "UPDATE books
-             SET status = 'organized', cover_path = COALESCE($1, cover_path),
-                 approved_at = COALESCE(approved_at, now()), updated_at = now()
-             WHERE id = $2",
-        )
-        .bind(&final_cover_path)
-        .bind(book_uuid)
-        .execute(&mut *tx)
-        .await?;
-        tx.commit().await?;
-
-        let _ = tokio::task::spawn_blocking(move || {
-            if let Some(inbox) = inbox_path {
-                let inbox_p = Path::new(&inbox);
-                if inbox_p.exists() && inbox_p != dest_epub {
-                    let _ = std::fs::remove_file(inbox_p);
-                }
+            if !ctx.verify_lease_tx(&mut tx).await? {
+                tx.rollback().await?;
+                tracing::warn!(book_id = %self.book_id, "Skipping book organize: worker lease lost");
+                return Ok(());
             }
-            if let Some(old_p) = old_storage_to_remove {
-                let _ = std::fs::remove_file(&old_p);
-                if let Some(parent) = old_p.parent() {
-                    let _ = std::fs::remove_dir(parent);
+
+            let current_book = sqlx::query("SELECT updated_at, cover_path FROM books WHERE id = $1 LIMIT 1")
+                .bind(book_uuid)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(current_book) = current_book else {
+                tx.rollback().await?;
+                return Ok(());
+            };
+            let current_updated_at: DateTime<Utc> = current_book.try_get("updated_at")?;
+            let current_cover_path: Option<String> = current_book.try_get("cover_path")?;
+
+            let current_file = sqlx::query("SELECT storage_path FROM book_files WHERE id = $1 LIMIT 1")
+                .bind(file_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(current_file) = current_file else {
+                tx.rollback().await?;
+                return Err(AppError::msg("Book file disappeared during organize"));
+            };
+            let current_storage_path: Option<String> = current_file.try_get("storage_path")?;
+
+            if current_updated_at != snapshot_updated_at
+                || current_storage_path != snapshot_storage_path
+                || current_cover_path != snapshot_cover_path
+            {
+                tx.rollback().await?;
+                drop(staged);
+                if attempt + 1 == MAX_ORGANIZE_ATTEMPTS {
+                    return Err(AppError::msg("Book changed concurrently during organize"));
                 }
+                continue;
             }
-        })
-        .await;
 
-        RouteCache::invalidate_opds_and_stats_in_db(&ctx.pool).await;
+            let (rollback_guard, gate) = PublishRollbackGuard::new();
+            let lease_lost_rx = ctx.lease_lost_rx();
+            let existing_cover_for_fallback = snapshot_cover_path.clone();
 
-        realtime::publish(
-            &ctx.pool,
-            &RealtimeEvent::BookOrganized {
-                user_id: owner_id,
-                book_id: self.book_id,
-            },
-        )
-        .await;
+            let publish_out = tokio::task::spawn_blocking(move || -> AppResult<Option<_>> {
+                let mut staged = staged;
+                let is_aborted = || {
+                    gate.lock().unwrap_or_else(|e| e.into_inner()).cancelled
+                        || lease_lost_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                };
+                let register_published = |path: &Path| -> bool {
+                    let mut g = gate.lock().unwrap_or_else(|e| e.into_inner());
+                    if g.cancelled || lease_lost_rx.as_ref().is_some_and(|rx| *rx.borrow()) {
+                        let _ = std::fs::remove_file(path);
+                        return false;
+                    }
+                    g.published_paths.push(path.to_path_buf());
+                    true
+                };
+
+                if is_aborted() {
+                    return Ok(None);
+                }
+
+                let dest_epub =
+                    publish_file_no_overwrite(&staged.tmp_epub, &staged.canonical_dest_dir, &staged.base, "epub")?;
+                staged.tmp_epub_guard.0 = None;
+                if !register_published(&dest_epub) {
+                    return Ok(None);
+                }
+
+                let old_storage_to_remove = staged.valid_existing_storage.take().filter(|old| old != &dest_epub);
+
+                let mut final_cover_path = existing_cover_for_fallback;
+                let mut old_cover_to_remove: Option<PathBuf> = None;
+                if let Some((tmp_cover, ext, mut tmp_cover_guard)) = staged.tmp_cover.take() {
+                    if is_aborted() {
+                        return Ok(None);
+                    }
+                    let dest_cover = publish_file_no_overwrite(&tmp_cover, &staged.canonical_dest_dir, "cover", &ext)?;
+                    tmp_cover_guard.0 = None;
+                    if !register_published(&dest_cover) {
+                        return Ok(None);
+                    }
+                    if let Some(valid_old_cover) = staged.valid_existing_cover.take()
+                        && valid_old_cover != dest_cover
+                    {
+                        old_cover_to_remove = Some(valid_old_cover);
+                    }
+                    final_cover_path = Some(dest_cover.to_string_lossy().to_string());
+                }
+
+                Ok(Some((
+                    dest_epub,
+                    staged.content_hash,
+                    staged.file_size,
+                    final_cover_path,
+                    old_storage_to_remove,
+                    old_cover_to_remove,
+                )))
+            })
+            .await
+            .map_err(|e| AppError::msg(format!("Organize publish task panicked: {e}")))??;
+
+            let Some((
+                dest_epub,
+                content_hash,
+                file_size,
+                final_cover_path,
+                old_storage_to_remove,
+                old_cover_to_remove,
+            )) = publish_out
+            else {
+                tx.rollback().await?;
+                return Ok(());
+            };
+
+            let dest_epub_str = dest_epub.to_string_lossy().to_string();
+
+            sqlx::query(
+                "UPDATE book_files
+                 SET storage_path = $1, inbox_path = NULL, content_hash = $2, file_size = $3, updated_at = now()
+                 WHERE id = $4",
+            )
+            .bind(&dest_epub_str)
+            .bind(&content_hash)
+            .bind(file_size)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await?;
+
+            sqlx::query(
+                "UPDATE books
+                 SET status = 'organized', cover_path = COALESCE($1, cover_path),
+                     approved_at = COALESCE(approved_at, now()), updated_at = now()
+                 WHERE id = $2",
+            )
+            .bind(&final_cover_path)
+            .bind(book_uuid)
+            .execute(&mut *tx)
+            .await?;
+
+            // Phase 3: Commit with uncertain-outcome reconciliation.
+            let published_paths = rollback_guard.take_for_commit();
+            if let Err(commit_err) = tx.commit().await {
+                reconcile_uncertain_commit(&ctx.pool, book_uuid, file_id, &published_paths).await;
+                return Err(commit_err.into());
+            }
+
+            // Phase 4: Post-commit cleanup of obsolete files & cache/SSE notifications.
+            let inb_cleanup = ctx.config.inbox_path.clone();
+            let final_cover_cleanup = final_cover_path.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                let inbox_root = Path::new(&inb_cleanup);
+                if let Some(inbox) = snapshot_inbox_path
+                    && let Ok(valid_inbox) = assert_path_within_root(inbox_root, Path::new(&inbox))
+                    && valid_inbox != dest_epub
+                {
+                    let _ = std::fs::remove_file(valid_inbox);
+                }
+                if let Some(old_p) = old_storage_to_remove
+                    && old_p != dest_epub
+                {
+                    let _ = std::fs::remove_file(&old_p);
+                    if let Some(parent) = old_p.parent() {
+                        let _ = std::fs::remove_dir(parent);
+                    }
+                }
+                if let Some(old_c) = old_cover_to_remove
+                    && final_cover_cleanup.as_deref().map(Path::new) != Some(old_c.as_path())
+                {
+                    let _ = std::fs::remove_file(&old_c);
+                }
+            })
+            .await;
+
+            RouteCache::invalidate_opds_and_stats_in_db(&ctx.pool).await;
+
+            realtime::publish(
+                &ctx.pool,
+                &RealtimeEvent::BookOrganized {
+                    user_id: owner_id,
+                    book_id: self.book_id,
+                },
+            )
+            .await;
+
+            return Ok(());
+        }
 
         Ok(())
     }

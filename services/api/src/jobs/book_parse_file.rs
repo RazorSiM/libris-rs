@@ -49,7 +49,12 @@ impl BookParseFileJob {
                     std::fs::create_dir_all(&covers_dir)?;
                     let ext = parsed.cover_ext.as_deref().unwrap_or("jpg");
                     let dest = covers_dir.join(format!("{book_uuid}.{ext}"));
-                    std::fs::write(&dest, cover_bytes)?;
+                    let tmp_dest = covers_dir.join(format!(".{book_uuid}-{}.tmp", Uuid::new_v4()));
+                    std::fs::write(&tmp_dest, cover_bytes)?;
+                    if let Err(err) = std::fs::rename(&tmp_dest, &dest) {
+                        let _ = std::fs::remove_file(&tmp_dest);
+                        return Err(err.into());
+                    }
                     cover_path = Some(dest.to_string_lossy().to_string());
                 }
 

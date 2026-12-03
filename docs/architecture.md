@@ -28,9 +28,9 @@ In local development (`devenv.nix`) and production, all components share one Pos
 ## Authentication & Security Boundaries
 
 - **Browser Sessions**: Encrypted `libris_session` cookie + Origin/CSRF middleware (`src/auth/csrf.rs`) on state-changing requests.
-- **App Passwords (`api_keys`)**: SHA-256 hashed tokens accepted via `Authorization: Bearer`, `x-api-key`, or HTTP Basic (`/opds/*`). Blocked from sensitive account/admin/settings routes by `require_cookie_session`.
+- **App Passwords (`api_keys`)**: SHA-256 hashed tokens accepted via `Authorization: Bearer`, `x-api-key`, or HTTP Basic (`/opds/*`). Blocked from sensitive account/admin/settings routes by `SessionUser`.
 - **KOReader Sync (`/kosync/*`)**: `x-auth-user` + `x-auth-key` verified against `kosync_credentials` using an `APP_KEY`-derived pepper.
-- **Authorization**: `BookPolicy` enforces owner-or-admin access for inbox/review/mutations; `AdminUser` and `AuthUser` extractors guard administrative and authenticated endpoints.
+- **Authorization**: `BookPolicy` enforces owner-or-admin access for inbox/review/mutations; `AdminUser`, `SessionUser`, and `ApiCaller` extractors guard administrative and authenticated endpoints.
 
 ## Book Ingestion & Sync Pipeline
 

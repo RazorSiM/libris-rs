@@ -42,6 +42,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.99"
+          components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@v2
         with:

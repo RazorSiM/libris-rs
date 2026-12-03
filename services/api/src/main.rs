@@ -77,6 +77,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
     let pool = app::db::create_pool(&config).await?;
+    let shutdown_rx = spawn_shutdown_signal();
 
     match cli.command {
         Commands::Migrate { force: _ } => {
@@ -89,13 +90,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let addr: SocketAddr = format!("{bind_host}:{bind_port}").parse()?;
 
             let state = app::state::AppState::new(pool.clone(), config)?;
-            let _cache_task = state.cache.spawn_listener();
-            let _sse_task = app::realtime::sse::spawn_pg_listener(pool, state.sse.clone());
+            let cache_task = state.cache.spawn_listener();
+            let sse_task = app::realtime::sse::spawn_pg_listener(pool, state.sse.clone());
+            let sse_hub = state.sse.clone();
 
             let router = app::http::build_router(state);
             let listener = tokio::net::TcpListener::bind(addr).await?;
             tracing::info!("Libris API listening on http://{addr}");
-            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>()).await?;
+            let mut http_shutdown = shutdown_rx.clone();
+            axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                .with_graceful_shutdown(async move {
+                    app::queue::wait_for_shutdown(&mut http_shutdown).await;
+                    tracing::info!("HTTP server shutting down; closing active SSE streams");
+                    sse_hub.close_all();
+                })
+                .await?;
+            cache_task.abort();
+            sse_task.abort();
         }
         Commands::Worker { queues } => {
             let keys = app::crypto::AppKeys::derive(&config.master_key, config.app_env)?;
@@ -110,16 +121,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 config,
                 keys,
                 queue: app::queue::QueueClient::new(pool),
+                lease: None,
             };
-            app::queue::worker::Worker::new(ctx).run(queue_list).await?;
+            app::queue::worker::Worker::new(ctx)
+                .run(queue_list, shutdown_rx)
+                .await?;
         }
         Commands::Scheduler => {
             let queue = app::queue::QueueClient::new(pool.clone());
-            app::queue::scheduler::run(pool, queue).await?;
+            app::queue::scheduler::run(pool, queue, shutdown_rx).await?;
         }
         Commands::InboxWatch => {
             let queue = app::queue::QueueClient::new(pool);
-            app::watcher::inbox_watch::run(config, queue).await?;
+            app::watcher::inbox_watch::run(config, queue, shutdown_rx).await?;
         }
         Commands::All { host, port } => {
             app::db::run_migrations(&pool).await?;
@@ -128,14 +142,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let addr: SocketAddr = format!("{bind_host}:{bind_port}").parse()?;
 
             let state = app::state::AppState::new(pool.clone(), config.clone())?;
-            let _cache_task = state.cache.spawn_listener();
-            let _sse_task = app::realtime::sse::spawn_pg_listener(pool.clone(), state.sse.clone());
+            let cache_task = state.cache.spawn_listener();
+            let sse_task = app::realtime::sse::spawn_pg_listener(pool.clone(), state.sse.clone());
+            let sse_hub = state.sse.clone();
 
             let worker_ctx = app::queue::JobContext {
                 pool: pool.clone(),
                 config: config.clone(),
                 keys: state.keys.clone(),
                 queue: state.queue.clone(),
+                lease: None,
             };
             let queues: Vec<String> = app::db::repos::jobs::ALL_QUEUES
                 .iter()
@@ -150,19 +166,53 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let scheduler_queue = state.queue.clone();
             let watcher_queue = state.queue;
 
-            tokio::try_join!(
+            let mut http_shutdown = shutdown_rx.clone();
+            let worker_shutdown = shutdown_rx.clone();
+            let scheduler_shutdown = shutdown_rx.clone();
+            let watcher_shutdown = shutdown_rx;
+
+            let res = tokio::try_join!(
                 async {
                     axum::serve(listener, router.into_make_service_with_connect_info::<SocketAddr>())
+                        .with_graceful_shutdown(async move {
+                            app::queue::wait_for_shutdown(&mut http_shutdown).await;
+                            tracing::info!("HTTP server shutting down; closing active SSE streams");
+                            sse_hub.close_all();
+                        })
                         .await
                         .map_err(app::error::AppError::from)
                 },
-                worker.run(queues),
-                app::queue::scheduler::run(pool, scheduler_queue),
-                app::watcher::inbox_watch::run(config, watcher_queue),
-            )?;
+                worker.run(queues, worker_shutdown),
+                app::queue::scheduler::run(pool, scheduler_queue, scheduler_shutdown),
+                app::watcher::inbox_watch::run(config, watcher_queue, watcher_shutdown),
+            );
+            cache_task.abort();
+            sse_task.abort();
+            res?;
         }
         Commands::KeyGenerate | Commands::OpenapiExport { .. } => unreachable!(),
     }
 
     Ok(())
+}
+
+fn spawn_shutdown_signal() -> tokio::sync::watch::Receiver<bool> {
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    tokio::spawn(async move {
+        #[cfg(unix)]
+        {
+            let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("install SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = sigterm.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        let _ = tx.send(true);
+    });
+    rx
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -43,6 +43,7 @@ struct ClientEntry {
 pub struct SseHub {
     next_id: Arc<AtomicU64>,
     clients: Arc<RwLock<HashMap<u64, ClientEntry>>>,
+    closed: Arc<AtomicBool>,
 }
 
 impl Default for SseHub {
@@ -56,23 +57,32 @@ impl SseHub {
         Self {
             next_id: Arc::new(AtomicU64::new(1)),
             clients: Arc::new(RwLock::new(HashMap::new())),
+            closed: Arc::new(AtomicBool::new(false)),
         }
     }
 
     pub fn register(&self, user_id: i64, is_admin: bool, session_tag: String) -> (u64, mpsc::Receiver<SseFrame>) {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(CLIENT_BUFFER);
+        if self.closed.load(Ordering::Acquire) {
+            return (id, rx);
+        }
         let entry = ClientEntry {
             user_id,
             is_admin,
             session_tag,
             tx,
         };
-        self.clients
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(id, entry);
+        let mut guard = self.clients.write().unwrap_or_else(|e| e.into_inner());
+        if !self.closed.load(Ordering::Acquire) {
+            guard.insert(id, entry);
+        }
         (id, rx)
+    }
+
+    pub fn close_all(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.clients.write().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     pub fn unregister(&self, conn_id: u64) {
@@ -403,4 +413,30 @@ fn async_stream(
             }
         },
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SseHub;
+
+    #[test]
+    fn close_all_terminates_active_and_new_streams() {
+        let hub = SseHub::new();
+        let (_id1, mut rx1) = hub.register(1, false, "tag1".to_owned());
+        assert_eq!(hub.client_count(), 1);
+
+        hub.close_all();
+        assert_eq!(hub.client_count(), 0);
+        assert!(matches!(
+            rx1.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        let (_id2, mut rx2) = hub.register(2, false, "tag2".to_owned());
+        assert_eq!(hub.client_count(), 0);
+        assert!(matches!(
+            rx2.try_recv(),
+            Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)
+        ));
+    }
 }

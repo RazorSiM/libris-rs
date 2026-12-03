@@ -1,6 +1,6 @@
 # `apps/web` — Vue 3 SPA
 
-- Plain Vue 3 SPA (no Inertia), built and served with Vite+ (`pnpm --filter @libris/web dev` runs `vp dev`, `build` runs `vp build`, `typecheck` runs `vue-tsc --noEmit`).
+- Plain Vue 3 SPA, built and served with Vite+ (`pnpm --filter @libris/web dev` runs `vp dev`, `build` runs `vp build`, `typecheck` runs `vue-tsc --noEmit`).
 - Vite dev server proxies `/api`, `/config.json`, `/_docs`, `/opds`, and `/kosync` to `127.0.0.1:3000`.
 
 ## API & Auth Wiring
