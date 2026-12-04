@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
-use app::jobs::{BookDetectedJob, BookOrganizeJob, BookParseFileJob};
+use app::jobs::{BookDetectedJob, BookOrganizeJob, BookParseFileJob, CleanupOrphanedFilesJob, CleanupStaleInboxJob};
 use app::queue::scheduler::{self, SchedulerState};
 use app::queue::worker::Worker;
 use app::queue::{JobContext, JobLease};
@@ -256,10 +256,13 @@ async fn scheduler_claims_slot_once_across_concurrent_instances(pool: PgPool) {
         "each due task slot should be claimed once across concurrent schedulers"
     );
 
-    let runs: i64 = sqlx::query_scalar("SELECT count(*) FROM scheduled_runs WHERE task = 'hardcover_sync'")
-        .fetch_one(&app.pool)
-        .await
-        .unwrap();
+    let missed_slot = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap();
+    let runs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_runs WHERE task = 'hardcover_sync' AND slot_at = $1")
+            .bind(missed_slot)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
     assert_eq!(runs, 1);
 
     let jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'hardcover-sync'")
@@ -426,6 +429,17 @@ async fn existing_v1_database_upgrades_cleanly(pool: PgPool) {
     .await
     .expect("check lease_token after upgrade");
     assert!(has_col_after, "forward migration must add jobs.lease_token");
+
+    let has_pub_at: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'upload_registry' AND column_name = 'published_at'
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check upload_registry.published_at after upgrade");
+    assert!(has_pub_at, "forward migration must add upload_registry.published_at");
 
     let lease = Uuid::new_v4();
     let inserted_lease: Option<Uuid> = sqlx::query_scalar(
@@ -1016,5 +1030,264 @@ async fn scheduler_retains_daily_catch_up_until_pass_succeeds(pool: PgPool) {
         .fetch_one(&app.pool)
         .await
         .expect("count hardcover_sync runs");
+    assert_eq!(runs, 1);
+}
+
+#[sqlx::test]
+async fn cleanup_orphaned_files_and_stale_inbox_preserve_concurrently_organized_books(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    // Seed a real file in library_dir so CleanupOrphanedFilesJob does not skip empty root.
+    let existing_epub = app.library_dir.join("real.epub");
+    std::fs::write(&existing_epub, b"real-epub").expect("write real epub");
+
+    // 1. Orphan cleanup race: book_file starts pointing to missing old.epub, then organizer moves it to real.epub.
+    let book_live = Uuid::new_v4();
+    sqlx::query("INSERT INTO books (id, status, title, created_by) VALUES ($1, 'organized', 'Live', $2)")
+        .bind(book_live)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let missing_path = app.library_dir.join("old-missing.epub");
+    let live_file_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO book_files (book_id, format, original_name, storage_path, file_size)
+         VALUES ($1, 'epub', 'live.epub', $2, 10)
+         RETURNING id",
+    )
+    .bind(book_live)
+    .bind(missing_path.to_string_lossy().to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    // Truly orphaned row that should still be deleted.
+    let book_dead = Uuid::new_v4();
+    sqlx::query("INSERT INTO books (id, status, title, created_by) VALUES ($1, 'organized', 'Dead', $2)")
+        .bind(book_dead)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let dead_file_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO book_files (book_id, format, original_name, storage_path, file_size)
+         VALUES ($1, 'epub', 'dead.epub', $2, 10)
+         RETURNING id",
+    )
+    .bind(book_dead)
+    .bind(app.library_dir.join("truly-missing.epub").to_string_lossy().to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    let mut org_tx = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_live.to_string())
+        .execute(&mut *org_tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE book_files SET storage_path = $1 WHERE id = $2")
+        .bind(existing_epub.to_string_lossy().to_string())
+        .bind(live_file_id)
+        .execute(&mut *org_tx)
+        .await
+        .unwrap();
+
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    let orphan_handle = tokio::spawn(async move { CleanupOrphanedFilesJob.handle(&ctx).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    org_tx.commit().await.unwrap();
+    orphan_handle.await.unwrap().unwrap();
+
+    let live_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_files WHERE id = $1)")
+        .bind(live_file_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let dead_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_files WHERE id = $1)")
+        .bind(dead_file_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(live_exists, "concurrently updated book_file must NOT be deleted");
+    assert!(!dead_exists, "truly orphaned book_file must be deleted");
+
+    // 2. Stale inbox cleanup race: two 31-day-old inbox books, one promoted to organized while locked.
+    let stale_book = Uuid::new_v4();
+    let promoted_book = Uuid::new_v4();
+    let stale_inbox = app.inbox_dir.join("stale-31d.epub");
+    let promoted_inbox = app.inbox_dir.join("promoted-31d.epub");
+    std::fs::write(&stale_inbox, b"stale").unwrap();
+    std::fs::write(&promoted_inbox, b"promoted").unwrap();
+
+    for (bid, path) in [(stale_book, &stale_inbox), (promoted_book, &promoted_inbox)] {
+        sqlx::query("INSERT INTO books (id, status, title, created_by, updated_at) VALUES ($1, 'inbox', 'Old', $2, now() - interval '31 days')")
+            .bind(bid)
+            .bind(admin.id)
+            .execute(&app.pool)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO book_files (book_id, format, original_name, inbox_path, file_size) VALUES ($1, 'epub', 'old.epub', $2, 5)")
+            .bind(bid)
+            .bind(path.to_string_lossy().to_string())
+            .execute(&app.pool)
+            .await
+            .unwrap();
+    }
+
+    let mut promo_tx = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(promoted_book.to_string())
+        .execute(&mut *promo_tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE books SET status = 'organized', updated_at = now() WHERE id = $1")
+        .bind(promoted_book)
+        .execute(&mut *promo_tx)
+        .await
+        .unwrap();
+
+    let ctx2 = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    let stale_handle = tokio::spawn(async move { CleanupStaleInboxJob.handle(&ctx2).await });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    promo_tx.commit().await.unwrap();
+    stale_handle.await.unwrap().unwrap();
+
+    let stale_still_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM books WHERE id = $1)")
+        .bind(stale_book)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let promoted_still_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM books WHERE id = $1)")
+        .bind(promoted_book)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(!stale_still_exists && !stale_inbox.exists());
+    assert!(promoted_still_exists && promoted_inbox.exists());
+}
+
+#[sqlx::test]
+async fn parse_job_aborts_without_publishing_when_organizer_moved_epub(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    let old_inbox = app.inbox_dir.join("moved-during-parse.epub");
+    let new_storage = app.library_dir.join("moved-during-parse.epub");
+    std::fs::write(
+        &old_inbox,
+        minimal_test_epub_with_cover("Stale Parse Title", "Old Author", b"old-cover"),
+    )
+    .unwrap();
+    std::fs::write(&new_storage, b"organized-bytes").unwrap();
+
+    let book_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO books (id, status, title, created_by) VALUES ($1, 'organized', 'Organized Title', $2)")
+        .bind(book_id)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO book_files (book_id, format, original_name, storage_path, inbox_path, file_size)
+         VALUES ($1, 'epub', 'moved.epub', $2, NULL, 15)",
+    )
+    .bind(book_id)
+    .bind(new_storage.to_string_lossy().to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    BookParseFileJob {
+        book_id: book_id.to_string(),
+        file_path: old_inbox.to_string_lossy().to_string(),
+        user_id: Some(admin.id),
+    }
+    .handle(&ctx)
+    .await
+    .expect("parse aborts cleanly when file moved");
+
+    let (title, cover_path): (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT title, cover_path FROM books WHERE id = $1")
+            .bind(book_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(title.as_deref(), Some("Organized Title"));
+    assert!(cover_path.is_none());
+
+    let candidate_cnt: i64 = sqlx::query_scalar("SELECT count(*) FROM book_metadata_candidates WHERE book_id = $1")
+        .bind(book_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(candidate_cnt, 0);
+
+    let fetch_jobs: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-fetch-metadata'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(fetch_jobs, 0);
+
+    let covers_dir = app.inbox_dir.join(".covers");
+    if covers_dir.exists() {
+        assert_eq!(std::fs::read_dir(&covers_dir).unwrap().count(), 0);
+    }
+}
+
+#[sqlx::test]
+async fn scheduler_restores_daily_catch_up_after_post_startup_outage(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let mut state = SchedulerState::new();
+
+    // 1. Startup pass at 01:00:00 UTC succeeds (hourly_maintenance runs; daily 02:00 tasks not due yet).
+    let t_startup = Utc.with_ymd_and_hms(2026, 12, 3, 1, 0, 0).unwrap();
+    state.step(&app.pool, &app.state.queue, t_startup).await.unwrap();
+    assert!(!state.catch_up_pending());
+
+    // 2. Post-startup outage across the 02:00:00 UTC daily slot.
+    let dead_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(Duration::from_millis(100))
+        .connect_lazy("postgres://postgres@127.0.0.1:1/libris")
+        .unwrap();
+    let t_outage = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 30).unwrap();
+    assert!(state.step(&dead_pool, &app.state.queue, t_outage).await.is_err());
+    assert!(
+        state.catch_up_pending(),
+        "post-startup failure must restore 24h catch-up window"
+    );
+
+    // 3. Recovery at 02:10:00 UTC (outside 2m window) must catch up the missed 02:00:00 UTC slot.
+    let t_recover = Utc.with_ymd_and_hms(2026, 12, 3, 2, 10, 0).unwrap();
+    state.step(&app.pool, &app.state.queue, t_recover).await.unwrap();
+    assert!(!state.catch_up_pending());
+
+    let missed_slot = Utc.with_ymd_and_hms(2026, 12, 3, 2, 0, 0).unwrap();
+    let runs: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM scheduled_runs WHERE task = 'hardcover_sync' AND slot_at = $1")
+            .bind(missed_slot)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
     assert_eq!(runs, 1);
 }

@@ -25,52 +25,91 @@ pub struct CleanupStaleInboxJob;
 
 impl CleanupStaleInboxJob {
     pub async fn handle(self, ctx: &JobContext) -> AppResult<()> {
-        sqlx::query("DELETE FROM upload_registry WHERE created_at < now() - interval '1 hour'")
-            .execute(&ctx.pool)
-            .await?;
+        sqlx::query(
+            "DELETE FROM upload_registry
+             WHERE published_at IS NULL
+               AND created_at < now() - interval '1 hour'",
+        )
+        .execute(&ctx.pool)
+        .await?;
 
-        let rows = sqlx::query(
-            "SELECT b.id, b.cover_path, bf.inbox_path
-             FROM books b
-             LEFT JOIN book_files bf ON bf.book_id = b.id
-             WHERE b.status = 'inbox' AND b.updated_at < now() - interval '30 days'",
+        let candidate_ids: Vec<Uuid> = sqlx::query_scalar(
+            "SELECT id
+             FROM books
+             WHERE status = 'inbox' AND updated_at < now() - interval '30 days'",
         )
         .fetch_all(&ctx.pool)
         .await?;
 
-        if rows.is_empty() {
+        if candidate_ids.is_empty() {
             return Ok(());
         }
 
-        let mut book_ids: Vec<Uuid> = Vec::new();
         let mut paths_to_delete: Vec<String> = Vec::new();
-        for row in rows {
-            let id: Uuid = row.try_get("id")?;
-            if !book_ids.contains(&id) {
-                book_ids.push(id);
+        for book_id in candidate_ids {
+            let mut tx = ctx.pool.begin().await?;
+            sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                .bind(book_id.to_string())
+                .execute(&mut *tx)
+                .await?;
+
+            let book_row = sqlx::query(
+                "SELECT cover_path
+                 FROM books
+                 WHERE id = $1 AND status = 'inbox' AND updated_at < now() - interval '30 days'
+                 LIMIT 1
+                 FOR UPDATE",
+            )
+            .bind(book_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+
+            let Some(book_row) = book_row else {
+                tx.rollback().await?;
+                continue;
+            };
+
+            let file_rows = sqlx::query("SELECT inbox_path FROM book_files WHERE book_id = $1 FOR UPDATE")
+                .bind(book_id)
+                .fetch_all(&mut *tx)
+                .await?;
+
+            let del = sqlx::query(
+                "DELETE FROM books
+                 WHERE id = $1 AND status = 'inbox' AND updated_at < now() - interval '30 days'",
+            )
+            .bind(book_id)
+            .execute(&mut *tx)
+            .await?;
+
+            if del.rows_affected() != 1 {
+                tx.rollback().await?;
+                continue;
             }
-            if let Ok(Some(cp)) = row.try_get::<Option<String>, _>("cover_path") {
+
+            tx.commit().await?;
+
+            if let Ok(Some(cp)) = book_row.try_get::<Option<String>, _>("cover_path") {
                 paths_to_delete.push(cp);
             }
-            if let Ok(Some(ip)) = row.try_get::<Option<String>, _>("inbox_path") {
-                paths_to_delete.push(ip);
+            for frow in file_rows {
+                if let Ok(Some(ip)) = frow.try_get::<Option<String>, _>("inbox_path") {
+                    paths_to_delete.push(ip);
+                }
             }
         }
 
-        sqlx::query("DELETE FROM books WHERE id = ANY($1)")
-            .bind(&book_ids)
-            .execute(&ctx.pool)
-            .await?;
-
-        let inbox_root = Path::new(&ctx.config.inbox_path).to_path_buf();
-        let _ = tokio::task::spawn_blocking(move || {
-            for p in paths_to_delete {
-                if let Ok(valid) = assert_path_within_root(&inbox_root, Path::new(&p)) {
-                    let _ = std::fs::remove_file(valid);
+        if !paths_to_delete.is_empty() {
+            let inbox_root = Path::new(&ctx.config.inbox_path).to_path_buf();
+            let _ = tokio::task::spawn_blocking(move || {
+                for p in paths_to_delete {
+                    if let Ok(valid) = assert_path_within_root(&inbox_root, Path::new(&p)) {
+                        let _ = std::fs::remove_file(valid);
+                    }
                 }
-            }
-        })
-        .await;
+            })
+            .await;
+        }
 
         Ok(())
     }
@@ -91,18 +130,29 @@ impl CleanupOrphanedFilesJob {
             return Ok(());
         }
 
-        let rows = sqlx::query("SELECT id, storage_path FROM book_files WHERE storage_path IS NOT NULL")
+        let rows = sqlx::query("SELECT id, book_id, storage_path FROM book_files WHERE storage_path IS NOT NULL")
             .fetch_all(&ctx.pool)
             .await?;
 
         for row in rows {
             let id: Uuid = row.try_get("id")?;
+            let book_id: Uuid = row.try_get("book_id")?;
             let path: String = row.try_get("storage_path")?;
             if !tokio::fs::try_exists(Path::new(&path)).await.unwrap_or(true) {
-                sqlx::query("DELETE FROM book_files WHERE id = $1")
-                    .bind(id)
-                    .execute(&ctx.pool)
+                let mut tx = ctx.pool.begin().await?;
+                sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+                    .bind(book_id.to_string())
+                    .execute(&mut *tx)
                     .await?;
+
+                if !tokio::fs::try_exists(Path::new(&path)).await.unwrap_or(true) {
+                    sqlx::query("DELETE FROM book_files WHERE id = $1 AND storage_path = $2")
+                        .bind(id)
+                        .bind(&path)
+                        .execute(&mut *tx)
+                        .await?;
+                }
+                tx.commit().await?;
             }
         }
         Ok(())

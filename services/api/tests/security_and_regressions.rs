@@ -138,7 +138,7 @@ async fn route_cache_epoch_invalidation_works(pool: PgPool) {
 
 #[cfg(unix)]
 #[sqlx::test]
-async fn cli_serve_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: PgPool) {
+async fn cli_all_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: PgPool) {
     use std::process::{Child, Command, Stdio};
     use std::time::Duration;
 
@@ -171,7 +171,7 @@ async fn cli_serve_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: 
 
     let bin = env!("CARGO_BIN_EXE_api");
     let child = Command::new(bin)
-        .args(["serve", "--host", "127.0.0.1", "--port", &port.to_string()])
+        .args(["all", "--host", "127.0.0.1", "--port", &port.to_string()])
         .env("DATABASE_URL", &test_db_url)
         .env("APP_KEY", "libris-test-master-key-32-bytes!")
         .env("APP_ENV", "testing")
@@ -182,7 +182,7 @@ async fn cli_serve_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: 
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn api serve");
+        .expect("spawn api all");
     let mut child_guard = KillOnDrop(Some(child));
 
     let client = reqwest::Client::new();
@@ -197,7 +197,7 @@ async fn cli_serve_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: 
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert!(ready, "api serve did not become ready in time");
+    assert!(ready, "api all did not become ready in time");
 
     let sse_url = format!("http://127.0.0.1:{port}/api/events");
     let mut sse_resp = client
@@ -256,6 +256,6 @@ async fn cli_serve_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: 
     })
     .await
     .expect("join wait")
-    .expect("api serve must exit within 5s after SIGTERM");
-    assert!(status.success(), "api serve must exit cleanly on SIGTERM, got {status}");
+    .expect("api all must exit within 5s after SIGTERM");
+    assert!(status.success(), "api all must exit cleanly on SIGTERM, got {status}");
 }

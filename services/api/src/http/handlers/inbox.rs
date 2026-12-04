@@ -515,41 +515,52 @@ pub async fn upload(
         let pool_cleanup = state.pool.clone();
         let rt_handle = tokio::runtime::Handle::current();
 
-        let publish_res = tokio::task::spawn_blocking(move || -> AppResult<Option<PathBuf>> {
-            if cancelled.load(Ordering::Acquire) {
-                rt_handle.spawn(async move {
-                    let _ = books_repo::unregister_upload(&pool_cleanup, reg_id).await;
-                });
-                return Ok(None);
-            }
-            match publish_file_no_overwrite(tmp_guard.path(), &inbox_clone, &stem, "epub") {
-                Ok(dest) => {
-                    tmp_guard.disarm();
-                    Ok(Some(dest))
-                }
-                Err(err) => {
+        let publish_res = tokio::task::spawn_blocking(
+            move || -> AppResult<Option<(PathBuf, tokio::sync::oneshot::Receiver<()>)>> {
+                if cancelled.load(Ordering::Acquire) {
                     rt_handle.spawn(async move {
                         let _ = books_repo::unregister_upload(&pool_cleanup, reg_id).await;
                     });
-                    Err(err)
+                    return Ok(None);
                 }
-            }
-        })
+                match publish_file_no_overwrite(tmp_guard.path(), &inbox_clone, &stem, "epub") {
+                    Ok(dest) => {
+                        tmp_guard.disarm();
+                        let dest_fn = dest
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("book.epub")
+                            .to_owned();
+                        let (pub_tx, pub_rx) = tokio::sync::oneshot::channel();
+                        rt_handle.spawn(async move {
+                            let _ = books_repo::mark_upload_published(&pool_cleanup, reg_id, &dest_fn).await;
+                            let _ = pub_tx.send(());
+                        });
+                        Ok(Some((dest, pub_rx)))
+                    }
+                    Err(err) => {
+                        rt_handle.spawn(async move {
+                            let _ = books_repo::unregister_upload(&pool_cleanup, reg_id).await;
+                        });
+                        Err(err)
+                    }
+                }
+            },
+        )
         .await
         .map_err(|e| AppError::msg(format!("Upload write panicked: {e}")))??;
 
         cancel_guard.0 = None;
-        let Some(dest) = publish_res else {
+        let Some((dest, pub_rx)) = publish_res else {
             continue;
         };
 
+        let _ = pub_rx.await;
         let dest_filename = dest
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("book.epub")
             .to_owned();
-
-        let _ = books_repo::update_upload_registration_filename(&state.pool, reg_id, &dest_filename).await;
 
         let dest_str = dest.to_string_lossy().to_string();
         let dedup = format!("book_detected:{dest_str}");

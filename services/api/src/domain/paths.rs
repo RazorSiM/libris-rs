@@ -255,7 +255,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 pub(crate) fn publish_file_fallback(src: &Path, dir: &Path, base: &str, clean_ext: &str) -> AppResult<PathBuf> {
     let clean_ext = clean_extension(clean_ext);
     let stem_budget = MAX_FILENAME_BYTES.saturating_sub(UUID_SUFFIX_BYTES + 1 + clean_ext.len());
@@ -345,9 +345,16 @@ pub fn publish_file_no_overwrite(src: &Path, dir: &Path, stem: &str, ext: &str) 
 #[cfg(test)]
 mod tests {
     use super::{
-        organized_book_dir, publish_file_fallback, publish_file_no_overwrite, publish_file_no_overwrite_with,
-        publish_staged_with, rename_noreplace,
+        organized_book_dir, publish_file_no_overwrite, publish_file_no_overwrite_with, publish_staged_with,
+        rename_noreplace,
     };
+
+    fn fake_rename_noreplace(src: &std::path::Path, dest: &std::path::Path) -> std::io::Result<()> {
+        if dest.exists() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "exists"));
+        }
+        std::fs::rename(src, dest)
+    }
 
     #[test]
     fn publish_file_no_overwrite_concurrent_same_stem_never_overwrites() {
@@ -446,8 +453,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn publish_file_fallback_concurrent_same_stem_never_overwrites() {
+        use super::publish_file_fallback;
         let dir = std::env::temp_dir().join(format!("libris-fallback-test-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).expect("create temp dir");
 
@@ -483,8 +492,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn publish_file_fallback_preserves_existing_and_stages_cross_dir() {
+        use super::publish_file_fallback;
         let base_dir = std::env::temp_dir().join(format!("libris-fallback-cross-{}", uuid::Uuid::new_v4()));
         let src_dir = base_dir.join("src");
         let dest_dir = base_dir.join("dest");
@@ -528,9 +539,9 @@ mod tests {
             "book",
             "epub",
             |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM")),
-            rename_noreplace,
+            fake_rename_noreplace,
         )
-        .expect("EPERM hard link must fall back to rename_noreplace");
+        .expect("EPERM hard link must fall back to rename");
 
         assert_eq!(dest, dir.join("book-1.epub"));
         assert_eq!(std::fs::read(&existing).expect("read existing"), b"existing-sentinel");
@@ -554,9 +565,9 @@ mod tests {
             "book",
             "epub",
             |_s, _d| Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "EOPNOTSUPP")),
-            rename_noreplace,
+            fake_rename_noreplace,
         )
-        .expect("Unsupported hard link must fall back to rename_noreplace");
+        .expect("Unsupported hard link must fall back to rename");
 
         assert_eq!(dest, dir.join("book.epub"));
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"payload");
@@ -589,9 +600,9 @@ mod tests {
                     Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "EPERM"))
                 }
             },
-            rename_noreplace,
+            fake_rename_noreplace,
         )
-        .expect("EXDEV then EPERM must fall back to rename_noreplace");
+        .expect("EXDEV then EPERM must fall back to rename");
 
         assert_eq!(dest, dest_dir.join("book.epub"));
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"cross-device-payload");
@@ -623,6 +634,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn rename_noreplace_refuses_to_overwrite_existing_file() {
         let dir = std::env::temp_dir().join(format!("libris-noreplace-{}", uuid::Uuid::new_v4()));
@@ -638,6 +650,19 @@ mod tests {
         assert_eq!(std::fs::read(&dest).expect("read dest"), b"existing-bytes");
         assert_eq!(std::fs::read(&src).expect("read src"), b"new-bytes");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[test]
+    fn rename_noreplace_returns_unsupported_on_other_platforms() {
+        let dir = std::env::temp_dir().join(format!("libris-other-plat-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let src = dir.join(".staged.tmp");
+        let dest = dir.join("dest.epub");
+        std::fs::write(&src, b"data").expect("write src");
+        let err = rename_noreplace(&src, &dest).expect_err("must return Unsupported");
+        assert_eq!(err.kind(), std::io::ErrorKind::Unsupported);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -109,9 +109,13 @@ async fn execute_task_tx(tx: &mut Transaction<'_, Postgres>, task: &str) -> AppR
             sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
                 .execute(&mut **tx)
                 .await?;
-            sqlx::query("DELETE FROM upload_registry WHERE created_at < now() - interval '1 hour'")
-                .execute(&mut **tx)
-                .await?;
+            sqlx::query(
+                "DELETE FROM upload_registry
+                 WHERE published_at IS NULL
+                   AND created_at < now() - interval '1 hour'",
+            )
+            .execute(&mut **tx)
+            .await?;
         }
         _ => {}
     }
@@ -156,6 +160,7 @@ pub async fn tick_window(
 
 pub struct SchedulerState {
     catch_up_pending: bool,
+    last_success_at: Option<DateTime<Utc>>,
 }
 
 impl Default for SchedulerState {
@@ -166,7 +171,10 @@ impl Default for SchedulerState {
 
 impl SchedulerState {
     pub fn new() -> Self {
-        Self { catch_up_pending: true }
+        Self {
+            catch_up_pending: true,
+            last_success_at: None,
+        }
     }
 
     pub fn catch_up_pending(&self) -> bool {
@@ -174,9 +182,21 @@ impl SchedulerState {
     }
 
     pub async fn step(&mut self, pool: &PgPool, queue: &QueueClient, now: DateTime<Utc>) -> AppResult<usize> {
-        let executed = tick_window(pool, queue, now, self.catch_up_pending).await?;
-        self.catch_up_pending = false;
-        Ok(executed)
+        let daily_catch_up = self.catch_up_pending
+            || self
+                .last_success_at
+                .is_none_or(|prev| now - prev >= ChronoDuration::minutes(2));
+        match tick_window(pool, queue, now, daily_catch_up).await {
+            Ok(executed) => {
+                self.catch_up_pending = false;
+                self.last_success_at = Some(now);
+                Ok(executed)
+            }
+            Err(err) => {
+                self.catch_up_pending = true;
+                Err(err)
+            }
+        }
     }
 }
 

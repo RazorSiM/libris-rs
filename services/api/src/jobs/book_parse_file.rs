@@ -178,6 +178,28 @@ impl BookParseFileJob {
         let owner_id: i64 = book_row.try_get("created_by")?;
         let old_cover_path: Option<String> = book_row.try_get("cover_path")?;
 
+        let matched_file_id: Option<Uuid> = sqlx::query_scalar(
+            "SELECT id FROM book_files
+             WHERE book_id = $1 AND (inbox_path = $2 OR storage_path = $2)
+             LIMIT 1
+             FOR UPDATE",
+        )
+        .bind(book_uuid)
+        .bind(&canonical_str)
+        .fetch_optional(&mut *tx)
+        .await?;
+
+        let Some(file_id) = matched_file_id else {
+            tx.rollback().await?;
+            drop(staged_cover);
+            tracing::warn!(
+                book_id = %self.book_id,
+                source = %canonical_str,
+                "Skipping book parse finalization: book file moved before finalization"
+            );
+            return Ok(());
+        };
+
         let mut rollback_guard = CoverRollbackGuard::default();
         let cover_path: Option<String> = if let Some((covers_dir, tmp_dest, ext, tmp_guard)) = staged_cover {
             let book_stem = book_uuid.to_string();
@@ -195,16 +217,22 @@ impl BookParseFileJob {
             None
         };
 
-        sqlx::query(
+        let file_res = sqlx::query(
             "UPDATE book_files
              SET original_content_hash = $1, updated_at = now()
-             WHERE book_id = $2 AND (inbox_path = $3 OR storage_path = $3)",
+             WHERE id = $2 AND (inbox_path = $3 OR storage_path = $3)",
         )
         .bind(original_content_hash)
-        .bind(book_uuid)
+        .bind(file_id)
         .bind(&canonical_str)
         .execute(&mut *tx)
         .await?;
+
+        if file_res.rows_affected() != 1 {
+            tx.rollback().await?;
+            drop(rollback_guard);
+            return Ok(());
+        }
 
         let meta = &parsed.metadata;
         let has_usable_metadata =

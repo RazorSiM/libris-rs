@@ -73,7 +73,7 @@ impl BookDetectedJob {
         let reg: Option<(Uuid, i64)> = sqlx::query_as(
             "SELECT id, user_id FROM upload_registry
              WHERE checksum = $1
-             ORDER BY (filename = $2) DESC, created_at ASC
+             ORDER BY (published_at IS NOT NULL) DESC, (filename = $2) DESC, created_at ASC
              LIMIT 1",
         )
         .bind(&checksum)

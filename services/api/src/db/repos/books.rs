@@ -301,9 +301,10 @@ pub async fn is_checksum_uploaded(pool: &PgPool, checksum: &str) -> AppResult<bo
 
 pub async fn register_upload(pool: &PgPool, checksum: &str, user_id: i64, filename: &str) -> AppResult<()> {
     sqlx::query(
-        "INSERT INTO upload_registry (checksum, user_id, filename)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (checksum, user_id) DO NOTHING",
+        "INSERT INTO upload_registry (checksum, user_id, filename, published_at)
+         VALUES ($1, $2, $3, now())
+         ON CONFLICT (checksum, user_id) DO UPDATE
+         SET published_at = COALESCE(upload_registry.published_at, now())",
     )
     .bind(checksum)
     .bind(user_id)
@@ -328,6 +329,17 @@ pub async fn claim_upload_registration(
         .execute(&mut *tx)
         .await?;
 
+    // Prune abandoned unpublished reservations for this checksum before checking duplicates.
+    sqlx::query(
+        "DELETE FROM upload_registry
+         WHERE checksum = $1
+           AND published_at IS NULL
+           AND created_at < now() - interval '1 hour'",
+    )
+    .bind(checksum)
+    .execute(&mut *tx)
+    .await?;
+
     let existing: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM book_files WHERE checksum = $1
          UNION ALL
@@ -343,8 +355,8 @@ pub async fn claim_upload_registration(
     }
 
     let id: Uuid = sqlx::query_scalar(
-        "INSERT INTO upload_registry (checksum, user_id, filename)
-         VALUES ($1, $2, $3)
+        "INSERT INTO upload_registry (checksum, user_id, filename, published_at)
+         VALUES ($1, $2, $3, NULL)
          RETURNING id",
     )
     .bind(checksum)
@@ -356,8 +368,8 @@ pub async fn claim_upload_registration(
     Ok(Some(id))
 }
 
-pub async fn update_upload_registration_filename(pool: &PgPool, reg_id: Uuid, filename: &str) -> AppResult<()> {
-    sqlx::query("UPDATE upload_registry SET filename = $1 WHERE id = $2")
+pub async fn mark_upload_published(pool: &PgPool, reg_id: Uuid, filename: &str) -> AppResult<()> {
+    sqlx::query("UPDATE upload_registry SET filename = $1, published_at = COALESCE(published_at, now()) WHERE id = $2")
         .bind(filename)
         .bind(reg_id)
         .execute(pool)

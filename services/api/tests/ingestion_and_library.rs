@@ -7,8 +7,9 @@ use app::db::repos::books as books_repo;
 use app::domain::epub::{compute_partial_md5, compute_sha256};
 use app::domain::paths::organized_book_dir;
 use app::jobs::book_organize::reconcile_uncertain_commit;
-use app::jobs::{BookDetectedJob, BookOrganizeJob};
+use app::jobs::{BookDetectedJob, BookOrganizeJob, CleanupStaleInboxJob};
 use app::queue::JobContext;
+use app::queue::scheduler;
 use app::queue::worker::Worker;
 use axum::body::Body;
 use axum::http::{Request, header};
@@ -595,10 +596,18 @@ async fn organize_aborts_cleanly_when_book_deleted_concurrently(pool: PgPool) {
     .await
     .expect("insert book_file");
 
-    let collected = books_repo::delete_book_and_collect_paths(&app.pool, book_id)
+    // Case A: Delete holds the per-book advisory lock while BookOrganizeJob stages and blocks on Phase 2.
+    let mut del_tx = app.pool.begin().await.expect("begin del_tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_id.to_string())
+        .execute(&mut *del_tx)
         .await
-        .expect("delete book");
-    assert_eq!(collected.len(), 1);
+        .expect("lock book_id in del_tx");
+    sqlx::query("DELETE FROM books WHERE id = $1")
+        .bind(book_id)
+        .execute(&mut *del_tx)
+        .await
+        .expect("delete book in del_tx");
 
     let ctx = JobContext {
         pool: app.pool.clone(),
@@ -607,19 +616,103 @@ async fn organize_aborts_cleanly_when_book_deleted_concurrently(pool: PgPool) {
         queue: app.state.queue.clone(),
         lease: None,
     };
-    BookOrganizeJob {
-        book_id: book_id.to_string(),
-        user_id: Some(admin.id),
-    }
-    .handle(&ctx)
-    .await
-    .expect("organize after delete exits cleanly");
+    let ctx_org = ctx.clone();
+    let org_handle = tokio::spawn(async move {
+        BookOrganizeJob {
+            book_id: book_id.to_string(),
+            user_id: Some(admin.id),
+        }
+        .handle(&ctx_org)
+        .await
+    });
 
-    assert_eq!(
-        std::fs::read_dir(&app.library_dir).expect("read library_dir").count(),
-        0,
-        "deleted book must not leave orphaned files in library_dir"
+    // Wait until Phase 1 stages `.organize-*.tmp`, proving Phase 2 is blocked on the advisory lock.
+    let book_dir = organized_book_dir(
+        &app.library_dir,
+        Some("Author"),
+        Some("Delete Race"),
+        &book_id.to_string(),
     );
+    let mut staged_seen = false;
+    for _ in 0..100 {
+        if let Ok(entries) = std::fs::read_dir(&book_dir)
+            && entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().starts_with(".organize-"))
+        {
+            staged_seen = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        staged_seen,
+        "BookOrganizeJob must stage before blocking on advisory lock"
+    );
+    assert!(!org_handle.is_finished(), "BookOrganizeJob must block on delete lock");
+
+    del_tx.commit().await.expect("commit del_tx");
+    org_handle
+        .await
+        .expect("join org")
+        .expect("organize after concurrent delete exits cleanly");
+
+    let has_epub_or_tmp = std::fs::read_dir(&book_dir).ok().is_some_and(|entries| {
+        entries.filter_map(Result::ok).any(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            n.ends_with(".epub") || n.ends_with(".tmp")
+        })
+    });
+    assert!(
+        !has_epub_or_tmp,
+        "deleted book must not leave orphaned EPUB or tmp files in library_dir"
+    );
+
+    // Case B: BookOrganizeJob holds the advisory lock and updates storage_path while delete waits.
+    let book_id2 = Uuid::new_v4();
+    sqlx::query("INSERT INTO books (id, status, title, author, created_by) VALUES ($1, 'review', 'Delete Race 2', 'Author', $2)")
+        .bind(book_id2)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .expect("insert book 2");
+    let file_id2: Uuid = sqlx::query_scalar(
+        "INSERT INTO book_files (book_id, format, original_name, inbox_path, file_size)
+         VALUES ($1, 'epub', 'delete-race-2.epub', $2, 100)
+         RETURNING id",
+    )
+    .bind(book_id2)
+    .bind(epub_path.to_string_lossy().to_string())
+    .fetch_one(&app.pool)
+    .await
+    .expect("insert book_file 2");
+
+    let mut org_tx = app.pool.begin().await.expect("begin org_tx");
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_id2.to_string())
+        .execute(&mut *org_tx)
+        .await
+        .expect("lock book_id2 in org_tx");
+    let new_storage = app.library_dir.join("Author/Delete Race 2/Delete Race 2.epub");
+    sqlx::query("UPDATE book_files SET storage_path = $1, inbox_path = NULL WHERE id = $2")
+        .bind(new_storage.to_string_lossy().to_string())
+        .bind(file_id2)
+        .execute(&mut *org_tx)
+        .await
+        .expect("update storage_path in org_tx");
+
+    let pool_del = app.pool.clone();
+    let del_handle = tokio::spawn(async move { books_repo::delete_book_and_collect_paths(&pool_del, book_id2).await });
+
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!del_handle.is_finished(), "delete must block on book advisory lock");
+
+    org_tx.commit().await.expect("commit org_tx");
+    let collected = del_handle
+        .await
+        .expect("join del")
+        .expect("delete succeeds after org_tx commits");
+    assert_eq!(collected, vec![new_storage.to_string_lossy().to_string()]);
 }
 
 #[sqlx::test]
@@ -696,4 +789,186 @@ async fn non_admin_upload_records_owner_before_detection_even_without_enqueue(po
             .expect("reclaim 2")
             .is_some()
     );
+}
+
+#[sqlx::test]
+async fn organize_discards_stale_cover_url_when_snapshot_changes(pool: PgPool) {
+    use axum::routing::get;
+
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    let epub_path = app.inbox_dir.join("cover-race.epub");
+    std::fs::write(&epub_path, minimal_epub("Cover Race", "Author")).expect("write epub");
+
+    let book_id = Uuid::new_v4();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock cover server");
+    let port = listener.local_addr().expect("local_addr").port();
+    let old_url = format!("http://127.0.0.1:{port}/old.jpg");
+    let new_url = format!("http://127.0.0.1:{port}/new.jpg");
+
+    sqlx::query("INSERT INTO books (id, status, title, author, cover_url, created_by) VALUES ($1, 'review', 'Cover Race', 'Author', $2, $3)")
+        .bind(book_id)
+        .bind(&old_url)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .expect("insert book");
+    sqlx::query(
+        "INSERT INTO book_files (book_id, format, original_name, inbox_path, file_size)
+         VALUES ($1, 'epub', 'cover-race.epub', $2, 100)",
+    )
+    .bind(book_id)
+    .bind(epub_path.to_string_lossy().to_string())
+    .execute(&app.pool)
+    .await
+    .expect("insert book_file");
+
+    let pool_srv = app.pool.clone();
+    let new_url_srv = new_url.clone();
+    let cover_router = axum::Router::new()
+        .route(
+            "/old.jpg",
+            get(move || {
+                let pool_srv = pool_srv.clone();
+                let new_url_srv = new_url_srv.clone();
+                async move {
+                    // Simulate a concurrent metadata edit changing cover_url while /old.jpg is fetched.
+                    sqlx::query(
+                        "UPDATE books SET cover_url = $1, updated_at = now() + interval '1 second' WHERE id = $2",
+                    )
+                    .bind(&new_url_srv)
+                    .bind(book_id)
+                    .execute(&pool_srv)
+                    .await
+                    .expect("update cover_url");
+                    let mut body = vec![0xFF, 0xD8, 0xFF, 0xE0];
+                    body.extend_from_slice(b"old-cover-bytes");
+                    ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], body)
+                }
+            }),
+        )
+        .route(
+            "/new.jpg",
+            get(|| async {
+                let mut body = vec![0xFF, 0xD8, 0xFF, 0xE0];
+                body.extend_from_slice(b"new-cover-bytes");
+                ([(axum::http::header::CONTENT_TYPE, "image/jpeg")], body)
+            }),
+        );
+
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, cover_router).await;
+    });
+
+    let mut cfg = app.state.config.clone();
+    cfg.cover_fetch_allowlist = format!("http://127.0.0.1:{port}");
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: cfg,
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+
+    BookOrganizeJob {
+        book_id: book_id.to_string(),
+        user_id: Some(admin.id),
+    }
+    .handle(&ctx)
+    .await
+    .expect("organize retries with new snapshot cover_url");
+
+    srv_task.abort();
+
+    let cover_path: String = sqlx::query_scalar("SELECT cover_path FROM books WHERE id = $1")
+        .bind(book_id)
+        .fetch_one(&app.pool)
+        .await
+        .expect("query cover_path");
+    let cover_bytes = std::fs::read(&cover_path).expect("read organized cover");
+    assert!(
+        cover_bytes.ends_with(b"new-cover-bytes"),
+        "organized cover must come from the updated snapshot URL, not the stale cover_url"
+    );
+}
+
+#[sqlx::test]
+async fn maintenance_preserves_published_upload_owner_and_expires_unpublished_reservations(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let reader = app.create_reader().await;
+
+    // Upload A: published > 1h ago (waiting in a paused/backlogged detection queue).
+    let epub_a = app.inbox_dir.join("published-old.epub");
+    std::fs::write(&epub_a, minimal_epub("Published Old", "Author")).expect("write epub A");
+    let checksum_a = compute_sha256(&epub_a).expect("sha256 A");
+    let reg_a = books_repo::claim_upload_registration(&app.pool, &checksum_a, reader.id, "published-old.epub")
+        .await
+        .expect("claim A")
+        .expect("reg_a");
+    books_repo::mark_upload_published(&app.pool, reg_a, "published-old.epub")
+        .await
+        .expect("mark A published");
+    sqlx::query("UPDATE upload_registry SET created_at = now() - interval '2 hours', published_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(reg_a)
+        .execute(&app.pool)
+        .await
+        .expect("backdate A");
+
+    // Upload B: abandoned unpublished reservation > 1h ago.
+    let reg_b =
+        books_repo::claim_upload_registration(&app.pool, "unpublished-dead-checksum", reader.id, "abandoned.epub")
+            .await
+            .expect("claim B")
+            .expect("reg_b");
+    sqlx::query("UPDATE upload_registry SET created_at = now() - interval '2 hours' WHERE id = $1")
+        .bind(reg_b)
+        .execute(&app.pool)
+        .await
+        .expect("backdate B");
+
+    // Run both hourly_maintenance (via scheduler) and CleanupStaleInboxJob.
+    let now = chrono::Utc::now();
+    scheduler::tick_window(&app.pool, &app.state.queue, now, true)
+        .await
+        .expect("scheduler tick");
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: app.state.config.clone(),
+        keys: app.state.keys.clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    CleanupStaleInboxJob.handle(&ctx).await.expect("cleanup stale inbox");
+
+    let a_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM upload_registry WHERE id = $1)")
+        .bind(reg_a)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    let b_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM upload_registry WHERE id = $1)")
+        .bind(reg_b)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(a_exists, "published upload ownership must survive maintenance");
+    assert!(!b_exists, "abandoned unpublished reservation must expire");
+
+    // Detection later consumes reg_a and assigns ownership to reader (not admin).
+    BookDetectedJob {
+        file_path: epub_a.to_string_lossy().to_string(),
+    }
+    .handle(&ctx)
+    .await
+    .expect("detect published upload");
+
+    let owner: i64 = sqlx::query_scalar("SELECT created_by FROM books LIMIT 1")
+        .fetch_one(&app.pool)
+        .await
+        .expect("query owner");
+    assert_eq!(owner, reader.id);
+    assert_ne!(owner, admin.id);
 }
