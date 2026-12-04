@@ -15,9 +15,9 @@ fn is_safe_method(method: &Method) -> bool {
 
 fn has_cookie(headers: &HeaderMap) -> bool {
     headers
-        .get(COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|c| !c.trim().is_empty())
+        .get_all(COOKIE)
+        .iter()
+        .any(|v| v.to_str().map_or(true, |c| !c.trim().is_empty()))
 }
 
 fn is_trusted_origin(origin: &str, headers: &HeaderMap, state: &AppState) -> bool {
@@ -33,10 +33,17 @@ fn is_trusted_origin(origin: &str, headers: &HeaderMap, state: &AppState) -> boo
     }
 
     if let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) {
-        let http_origin = format!("http://{host}");
+        let https_only = state.config.session_cookie_secure
+            || state.config.app_url.trim().to_ascii_lowercase().starts_with("https://");
         let https_origin = format!("https://{host}");
-        if normalized.eq_ignore_ascii_case(&http_origin) || normalized.eq_ignore_ascii_case(&https_origin) {
+        if normalized.eq_ignore_ascii_case(&https_origin) {
             return true;
+        }
+        if !https_only {
+            let http_origin = format!("http://{host}");
+            if normalized.eq_ignore_ascii_case(&http_origin) {
+                return true;
+            }
         }
     }
 
@@ -60,6 +67,16 @@ pub async fn verify_browser_origin(State(state): State<AppState>, request: Reque
     }
 
     let headers = request.headers();
+    if let Some(origin_val) = headers.get(ORIGIN) {
+        let Ok(origin) = origin_val.to_str() else {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Untrusted origin" }))).into_response();
+        };
+        if !is_trusted_origin(origin, headers, &state) {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Untrusted origin" }))).into_response();
+        }
+        return next.run(request).await;
+    }
+
     let sec_fetch_site = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok());
     if let Some(sfs) = sec_fetch_site
         && sfs.eq_ignore_ascii_case("cross-site")
@@ -71,14 +88,10 @@ pub async fn verify_browser_origin(State(state): State<AppState>, request: Reque
             .into_response();
     }
 
-    if let Some(origin) = headers.get(ORIGIN).and_then(|v| v.to_str().ok()) {
-        if !is_trusted_origin(origin, headers, &state) {
-            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Untrusted origin" }))).into_response();
-        }
-        return next.run(request).await;
-    }
-
-    if let Some(referer) = headers.get(REFERER).and_then(|v| v.to_str().ok()) {
+    if let Some(referer_val) = headers.get(REFERER) {
+        let Ok(referer) = referer_val.to_str() else {
+            return (StatusCode::FORBIDDEN, Json(json!({ "error": "Untrusted referer" }))).into_response();
+        };
         let ref_origin = Url::parse(referer).ok().map(|u| u.origin().ascii_serialization());
         if let Some(ref_origin) = ref_origin
             && is_trusted_origin(&ref_origin, headers, &state)

@@ -28,7 +28,8 @@ All configuration options supported by Libris (`services/api`), [`docker-compose
 | `DB_DATABASE` | `libris` | If no `DATABASE_URL` | PostgreSQL database name |
 | `DB_USERNAME` | `libris` | If no `DATABASE_URL` | PostgreSQL username |
 | `DB_PASSWORD` | *(empty)* | If no `DATABASE_URL` | PostgreSQL password |
-| `DB_MAX_CONNECTIONS` | `20` (`10` in Compose) | No | SQLx `PgPool` maximum connections per process |
+| `DB_MAX_CONNECTIONS` | `20` (`10` in Compose) | No | SQLx `PgPool` maximum query connections per process (`LISTEN/NOTIFY` listeners use dedicated connections outside this pool) |
+| `DB_STATEMENT_TIMEOUT_SECS` | `30` | No | PostgreSQL per-connection `statement_timeout` in seconds (`0` disables) |
 
 ## Sessions, Cache & Realtime (PostgreSQL 17)
 
@@ -36,8 +37,8 @@ Libris uses PostgreSQL tables (`sessions`, `jobs`, `failed_jobs`, `queue_state`,
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `SESSION_LIFETIME` | `120` | Session idle lifetime in minutes |
-| `SESSION_ENCRYPT` | `false` | Encrypt serialized session payloads using `APP_KEY` |
+| `SESSION_LIFETIME` | `120` | Session idle lifetime in minutes (clamped to `1..=525600`) |
+| `SESSION_COOKIE_SECURE` | `false` (`true` in production with `https://` `APP_URL`) | Set the `Secure` attribute on session cookies |
 
 ## Libris Storage, SPA & Security
 
@@ -48,8 +49,8 @@ Libris uses PostgreSQL tables (`sessions`, `jobs`, `failed_jobs`, `queue_state`,
 | `LIBRIS_LIBRARY_PATH` | `./tmp/library` (`/data/library` in Compose) | Organized library storage directory (books & covers) |
 | `LIBRIS_COVER_FETCH_ALLOWLIST` | *(empty)* | Optional comma-separated allowlist of extra hostnames permitted for remote cover downloads (private/loopback/link-local IPs remain blocked by SSRF guards) |
 | `LIBRIS_DOCS_URL` | `https://docs.libris.raz.wtf` | External documentation link shown in the UI |
-| `TRUST_PROXY_HEADERS` | `false` | Trust `Forwarded` / `X-Forwarded-*` headers from any proxy (`*`) when `TRUSTED_PROXIES` is empty |
-| `TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy IPs/CIDRs (e.g. `172.16.0.0/12,10.0.0.0/8`). Takes precedence over `TRUST_PROXY_HEADERS` |
+| `TRUST_PROXY_HEADERS` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers from any peer when `TRUSTED_PROXIES` is empty |
+| `TRUSTED_PROXIES` | *(empty)* | Comma-separated proxy IPs/CIDRs (e.g. `172.16.0.0/12,10.0.0.0/8`). Only peers matching these CIDRs are trusted for `X-Forwarded-For` / `X-Real-IP` (parsed right-to-left) |
 | `CORS_ALLOWED_ORIGINS` | *(empty)* | Comma-separated additional allowed origins for CORS and Origin/CSRF verification |
 
 ## Docker Compose & Runtime Tuning
@@ -60,6 +61,9 @@ Libris uses PostgreSQL tables (`sessions`, `jobs`, `failed_jobs`, `queue_state`,
 | `LIBRIS_INBOX_HOST_PATH` | `./data/inbox` | Host bind-mount path for `/data/inbox` |
 | `LIBRIS_LIBRARY_HOST_PATH` | `./data/library` | Host bind-mount path for `/data/library` |
 | `TOKIO_WORKER_THREADS` | *(CPU count)* | Override Tokio async worker thread count |
+| `SHUTDOWN_DRAIN_TIMEOUT_SECS` | `20` | Maximum seconds to wait for active requests/jobs to drain after shutdown is signalled. Container `stop_grace_period` must exceed this by at least ~10–15s to cover post-drain lease release (2s) and Tokio runtime shutdown (5s) |
+| `LIBRIS_STOP_GRACE_PERIOD` | `35s` (Compose) | Docker Compose `stop_grace_period` for Libris containers. Keep at least 10–15s higher than `SHUTDOWN_DRAIN_TIMEOUT_SECS` so `docker compose stop` does not send `SIGKILL` before lease release and runtime shutdown finish |
+| `ARGON2_MAX_CONCURRENCY` | *(`clamp(CPU count, 1, 4)`)* | Maximum concurrent Argon2 password hash/verify operations per process |
 | `MIMALLOC_PURGE_DELAY` | *(allocator default)* | Purge delay (ms) for `mimalloc` to return freed pages to the OS sooner on low-RAM hosts |
 
 ## Production Security Behavior (`APP_ENV=production`)

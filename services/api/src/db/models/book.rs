@@ -63,6 +63,7 @@ pub struct BookFile {
     pub checksum: Option<String>,
     pub content_hash: Option<String>,
     pub original_content_hash: Option<String>,
+    pub missing_since: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

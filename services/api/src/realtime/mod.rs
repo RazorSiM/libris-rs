@@ -42,10 +42,29 @@ pub enum RealtimeEvent {
 }
 
 pub async fn publish(pool: &PgPool, event: &RealtimeEvent) {
-    let Ok(payload) = serde_json::to_string(event) else {
+    let owned;
+    let to_serialize = match event {
+        RealtimeEvent::JobFailed {
+            user_id,
+            book_id,
+            queue,
+            error,
+        } if error.len() > 4096 => {
+            let end = error.floor_char_boundary(4093);
+            owned = RealtimeEvent::JobFailed {
+                user_id: *user_id,
+                book_id: book_id.clone(),
+                queue: queue.clone(),
+                error: format!("{}...", &error[..end]),
+            };
+            &owned
+        }
+        _ => event,
+    };
+
+    let Ok(payload) = serde_json::to_string(to_serialize) else {
         return;
     };
-    // pg_notify rejects payloads >= 8000 bytes; truncate error if needed.
     if payload.len() >= 7900 {
         tracing::warn!(len = payload.len(), "RealtimeEvent payload too large for pg_notify");
         return;

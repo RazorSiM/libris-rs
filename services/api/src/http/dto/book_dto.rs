@@ -18,10 +18,15 @@ pub struct PaginationDto {
 
 impl PaginationDto {
     pub fn new(page: i64, limit: i64, total: i64) -> Self {
-        let total_pages = if total <= 0 { 1 } else { (total + limit - 1) / limit };
+        let safe_limit = limit.max(1);
+        let total_pages = if total <= 0 {
+            1
+        } else {
+            total.saturating_add(safe_limit - 1) / safe_limit
+        };
         Self {
             page,
-            limit,
+            limit: safe_limit,
             total,
             total_pages,
         }

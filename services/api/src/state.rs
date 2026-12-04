@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use axum::extract::FromRef;
 use axum_extra::extract::cookie::Key;
 use sqlx::PgPool;
@@ -13,8 +15,8 @@ use crate::realtime::sse::SseHub;
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
-    pub config: AppConfig,
-    pub keys: AppKeys,
+    pub config: Arc<AppConfig>,
+    pub keys: Arc<AppKeys>,
     pub sessions: SmartPgSessionStore,
     pub cache: RouteCache,
     pub sse: SseHub,
@@ -30,8 +32,8 @@ impl AppState {
         let queue = QueueClient::new(pool.clone());
         Ok(Self {
             pool,
-            config,
-            keys,
+            config: Arc::new(config),
+            keys: Arc::new(keys),
             sessions,
             cache,
             sse,
@@ -48,13 +50,13 @@ impl FromRef<AppState> for PgPool {
 
 impl FromRef<AppState> for AppConfig {
     fn from_ref(state: &AppState) -> Self {
-        state.config.clone()
+        (*state.config).clone()
     }
 }
 
 impl FromRef<AppState> for AppKeys {
     fn from_ref(state: &AppState) -> Self {
-        state.keys.clone()
+        (*state.keys).clone()
     }
 }
 

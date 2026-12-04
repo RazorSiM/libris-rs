@@ -1,20 +1,67 @@
-use sqlx::{PgPool, Row};
+use chrono::{DateTime, Utc};
+use sqlx::{PgPool, Postgres, QueryBuilder, Row};
+use uuid::Uuid;
 
 use crate::db::repos::books::{BOOK_SELECT_COLS, attach_files_to_books};
 use crate::db::repos::escape_like;
 use crate::error::AppResult;
 use crate::http::dto::book_dto::{BookDto, UploaderDto};
 
+#[derive(Debug, Clone, Copy)]
+pub enum InboxSort {
+    CreatedDesc,
+    CreatedAsc,
+    TitleAsc,
+    TitleDesc,
+}
+
+impl InboxSort {
+    fn order_sql(self) -> &'static str {
+        match self {
+            Self::CreatedDesc => "b.created_at DESC",
+            Self::CreatedAsc => "b.created_at ASC",
+            Self::TitleAsc => "b.title ASC NULLS LAST, b.created_at DESC",
+            Self::TitleDesc => "b.title DESC NULLS LAST, b.created_at DESC",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub enum LibrarySort {
+    TitleAsc,
+    TitleDesc,
+    AuthorAsc,
+    AuthorDesc,
+    SeriesAsc,
+    CreatedDesc,
+    ApprovedDesc,
+}
+
+impl LibrarySort {
+    fn order_sql(self) -> &'static str {
+        match self {
+            Self::TitleAsc => "b.title ASC NULLS LAST, b.created_at DESC",
+            Self::TitleDesc => "b.title DESC NULLS LAST, b.created_at DESC",
+            Self::AuthorAsc => "b.author ASC NULLS LAST, b.title ASC NULLS LAST",
+            Self::AuthorDesc => "b.author DESC NULLS LAST, b.title ASC NULLS LAST",
+            Self::SeriesAsc => "b.series ASC NULLS LAST, b.series_index ASC NULLS LAST, b.title ASC NULLS LAST",
+            Self::CreatedDesc => "b.created_at ASC",
+            Self::ApprovedDesc => "b.created_at DESC",
+        }
+    }
+}
+
 pub async fn list_inbox(
     pool: &PgPool,
     is_admin: bool,
     user_id: i64,
     search: Option<&str>,
-    order_clause: &str,
+    sort: InboxSort,
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<BookDto>, i64)> {
     let like_search = search.map(|s| format!("%{}%", escape_like(s)));
+    let order_clause = sort.order_sql();
 
     let count_fut = sqlx::query_scalar::<_, i64>(
         "SELECT count(*)
@@ -88,80 +135,84 @@ pub struct LibraryFilters<'a> {
     pub language: Option<&'a str>,
     pub series: Option<&'a str>,
     pub uploader: Option<i64>,
-    pub order_clause: &'a str,
+    pub sort: LibrarySort,
     pub limit: i64,
     pub offset: i64,
 }
 
+fn push_library_filters<'a>(
+    qb: &mut QueryBuilder<'a, Postgres>,
+    f: &LibraryFilters<'a>,
+    ilike_search: Option<&'a str>,
+) {
+    qb.push("b.status = 'organized'");
+    if f.search.is_some()
+        && let Some(ilike) = ilike_search
+    {
+        qb.push(" AND (b.search_vector @@ q.tsq OR b.title ILIKE ")
+            .push_bind(ilike)
+            .push(" ESCAPE '\\' OR b.author ILIKE ")
+            .push_bind(ilike)
+            .push(" ESCAPE '\\')");
+    }
+    if let Some(author) = f.author {
+        qb.push(" AND b.author = ").push_bind(author);
+    }
+    if let Some(genre) = f.genre {
+        qb.push(" AND ").push_bind(genre).push(" = ANY(b.genres)");
+    }
+    if let Some(language) = f.language {
+        qb.push(" AND b.language = ").push_bind(language);
+    }
+    if let Some(series) = f.series {
+        qb.push(" AND b.series = ").push_bind(series);
+    }
+    if let Some(uploader) = f.uploader {
+        qb.push(" AND b.created_by = ").push_bind(uploader);
+    }
+}
+
 pub async fn list_library(pool: &PgPool, f: LibraryFilters<'_>) -> AppResult<(Vec<BookDto>, i64)> {
-    let has_filters = f.search.is_some()
-        || f.author.is_some()
-        || f.genre.is_some()
-        || f.language.is_some()
-        || f.series.is_some()
-        || f.uploader.is_some();
+    let order_clause = f.sort.order_sql();
+    let ilike_search = f.search.map(|s| format!("%{}%", escape_like(s)));
 
-    let (total, rows) = if !has_filters {
-        let count_fut =
-            sqlx::query_scalar::<_, i64>("SELECT count(*) FROM books b WHERE b.status = 'organized'").fetch_one(pool);
-        let list_sql = format!(
-            "SELECT {BOOK_SELECT_COLS}
-             FROM books b
-             JOIN users u ON u.id = b.created_by
-             WHERE b.status = 'organized'
-             ORDER BY {}
-             LIMIT $1 OFFSET $2",
-            f.order_clause
-        );
-        let list_fut = sqlx::query(&list_sql).bind(f.limit).bind(f.offset).fetch_all(pool);
-        tokio::try_join!(count_fut, list_fut)?
+    let mut count_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("");
+    if let Some(search) = f.search {
+        count_qb
+            .push("WITH q AS MATERIALIZED (SELECT websearch_to_tsquery('english', ")
+            .push_bind(search)
+            .push(") AS tsq) SELECT count(*) FROM books b CROSS JOIN q WHERE ");
     } else {
-        let ilike_search = f.search.map(|s| format!("%{}%", escape_like(s)));
-        let where_sql = "
-            b.status = 'organized'
-            AND ($1::text IS NULL OR b.search_vector @@ websearch_to_tsquery('english', $1)
-                 OR b.title ILIKE $2 ESCAPE '\\' OR b.author ILIKE $2 ESCAPE '\\')
-            AND ($3::text IS NULL OR b.author = $3)
-            AND ($4::text IS NULL OR $4 = ANY(b.genres))
-            AND ($5::text IS NULL OR b.language = $5)
-            AND ($6::text IS NULL OR b.series = $6)
-            AND ($7::bigint IS NULL OR b.created_by = $7)
-        ";
+        count_qb.push("SELECT count(*) FROM books b WHERE ");
+    }
+    push_library_filters(&mut count_qb, &f, ilike_search.as_deref());
 
-        let count_sql = format!("SELECT count(*) FROM books b WHERE {where_sql}");
-        let count_fut = sqlx::query_scalar::<_, i64>(&count_sql)
-            .bind(f.search)
-            .bind(&ilike_search)
-            .bind(f.author)
-            .bind(f.genre)
-            .bind(f.language)
-            .bind(f.series)
-            .bind(f.uploader)
-            .fetch_one(pool);
+    let mut list_qb: QueryBuilder<'_, Postgres> = QueryBuilder::new("");
+    if let Some(search) = f.search {
+        list_qb
+            .push("WITH q AS MATERIALIZED (SELECT websearch_to_tsquery('english', ")
+            .push_bind(search)
+            .push(") AS tsq) SELECT ")
+            .push(BOOK_SELECT_COLS)
+            .push(" FROM books b JOIN users u ON u.id = b.created_by CROSS JOIN q WHERE ");
+    } else {
+        list_qb
+            .push("SELECT ")
+            .push(BOOK_SELECT_COLS)
+            .push(" FROM books b JOIN users u ON u.id = b.created_by WHERE ");
+    }
+    push_library_filters(&mut list_qb, &f, ilike_search.as_deref());
+    list_qb
+        .push(" ORDER BY ")
+        .push(order_clause)
+        .push(" LIMIT ")
+        .push_bind(f.limit)
+        .push(" OFFSET ")
+        .push_bind(f.offset);
 
-        let list_sql = format!(
-            "SELECT {BOOK_SELECT_COLS}
-             FROM books b
-             JOIN users u ON u.id = b.created_by
-             WHERE {where_sql}
-             ORDER BY {}
-             LIMIT $8 OFFSET $9",
-            f.order_clause
-        );
-        let list_fut = sqlx::query(&list_sql)
-            .bind(f.search)
-            .bind(&ilike_search)
-            .bind(f.author)
-            .bind(f.genre)
-            .bind(f.language)
-            .bind(f.series)
-            .bind(f.uploader)
-            .bind(f.limit)
-            .bind(f.offset)
-            .fetch_all(pool);
-
-        tokio::try_join!(count_fut, list_fut)?
-    };
+    let count_fut = count_qb.build_query_scalar::<i64>().fetch_one(pool);
+    let list_fut = list_qb.build().fetch_all(pool);
+    let (total, rows) = tokio::try_join!(count_fut, list_fut)?;
 
     let mut data = Vec::with_capacity(rows.len());
     for row in rows {
@@ -209,37 +260,50 @@ pub async fn fetch_facets(
         .fetch_all(pool),
     )?;
 
-    let uploaders = uploader_rows
-        .into_iter()
-        .filter_map(|r| {
-            let id: i64 = r.try_get("id").ok()?;
-            let label: String = r.try_get("name").ok()?;
-            Some(UploaderDto {
-                id: id.to_string(),
-                label,
-            })
-        })
-        .collect();
+    let mut uploaders = Vec::with_capacity(uploader_rows.len());
+    for r in uploader_rows {
+        let id: i64 = r.try_get("id")?;
+        let label: String = r.try_get("name")?;
+        uploaders.push(UploaderDto {
+            id: id.to_string(),
+            label,
+        });
+    }
 
     Ok((authors, genres, languages, series, uploaders))
 }
 
-pub async fn list_sync_batch(pool: &PgPool, cursor: Option<&str>, limit: i64) -> AppResult<Vec<BookDto>> {
+pub async fn list_sync_batch(
+    pool: &PgPool,
+    cursor: Option<(DateTime<Utc>, Uuid)>,
+    limit: i64,
+) -> AppResult<(Vec<BookDto>, Option<(DateTime<Utc>, Uuid)>)> {
     let sql = format!(
-        "SELECT {BOOK_SELECT_COLS}
+        "SELECT {BOOK_SELECT_COLS}, b.updated_at AS raw_updated_at, b.id AS raw_id
          FROM books b
          JOIN users u ON u.id = b.created_by
          WHERE b.status = 'organized'
-           AND ($1::text IS NULL OR b.updated_at < $1::timestamptz)
-         ORDER BY b.updated_at DESC
-         LIMIT $2"
+           AND ($1::timestamptz IS NULL OR (b.updated_at, b.id) < ($1, $2))
+         ORDER BY b.updated_at DESC, b.id DESC
+         LIMIT $3"
     );
-    let rows = sqlx::query(&sql).bind(cursor).bind(limit).fetch_all(pool).await?;
+    let rows = sqlx::query(&sql)
+        .bind(cursor.map(|(ts, _)| ts))
+        .bind(cursor.map(|(_, id)| id))
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
     let mut books = Vec::with_capacity(rows.len());
-    for row in rows {
-        books.push(BookDto::from_row(&row)?);
+    let mut last_cursor = None;
+    for row in &rows {
+        books.push(BookDto::from_row(row)?);
     }
-    Ok(books)
+    if let Some(last) = rows.last() {
+        let ts: DateTime<Utc> = last.try_get("raw_updated_at")?;
+        let id: Uuid = last.try_get("raw_id")?;
+        last_cursor = Some((ts, id));
+    }
+    Ok((books, last_cursor))
 }
 
 pub struct SeriesRow {

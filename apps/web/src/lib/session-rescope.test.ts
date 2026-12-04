@@ -27,8 +27,14 @@ vi.mock("~/lib/auth-client", () => ({
   },
 }));
 
-const { installSessionRescope, reportSessionRescoped, setSessionRescope } =
-  await import("./session-rescope");
+const {
+  installSessionRescope,
+  installSessionVerifier,
+  reportSessionRescoped,
+  setSessionRescope,
+  setSessionVerifier,
+  verifyCurrentSession,
+} = await import("./session-rescope");
 const { useAuthStore } = await import("~/stores/auth");
 const { useAuth } = await import("~/composables/useAuth");
 
@@ -41,6 +47,7 @@ beforeEach(() => {
   setActivePinia(createPinia());
   vi.clearAllMocks();
   setSessionRescope(null);
+  setSessionVerifier(null);
 });
 
 describe("the installed rescope handler", () => {
@@ -128,5 +135,19 @@ describe("the report seam", () => {
     await reportSessionRescoped();
 
     expect(second).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("session verifier", () => {
+  it("distinguishes valid, invalid, and transient error outcomes", async () => {
+    getSession.mockResolvedValueOnce(session("alice", "admin"));
+    installSessionVerifier();
+    expect(await verifyCurrentSession()).toBe("valid");
+
+    getSession.mockResolvedValueOnce({ data: null, error: null });
+    expect(await verifyCurrentSession()).toBe("invalid");
+
+    getSession.mockResolvedValueOnce({ data: null, error: { message: "db down", status: 503 } });
+    expect(await verifyCurrentSession()).toBe("error");
   });
 });

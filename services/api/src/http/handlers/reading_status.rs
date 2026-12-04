@@ -101,19 +101,17 @@ pub async fn by_status(
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    let dir = match query.order.as_deref() {
-        Some("asc") => "ASC",
-        _ => "DESC",
+    let asc = matches!(query.order.as_deref(), Some("asc"));
+    let field = match query.sort.as_deref() {
+        Some("title") => reading::ReadingSortField::Title,
+        Some("author") => reading::ReadingSortField::Author,
+        Some("percentage") => reading::ReadingSortField::Progress,
+        _ => reading::ReadingSortField::Recent,
     };
-    let order_clause = match query.sort.as_deref() {
-        Some("title") => format!("title {dir} NULLS LAST, created_at DESC"),
-        Some("author") => format!("author {dir} NULLS LAST, created_at DESC"),
-        Some("percentage") => format!("max_pct {dir}, created_at DESC"),
-        _ => format!("last_activity {dir} NULLS LAST"),
-    };
+    let sort = reading::ReadingSort { field, asc };
 
     let (rows, total) =
-        reading::list_by_reading_status(&state.pool, user.id, &status, search, &order_clause, limit, offset).await?;
+        reading::list_by_reading_status(&state.pool, user.id, &status, search, sort, limit, offset).await?;
 
     let data = rows
         .into_iter()

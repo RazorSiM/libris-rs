@@ -330,3 +330,55 @@ describe("login()", () => {
     await expect(auth.login("reader@example.test", "pw")).rejects.toThrow(/network/i);
   });
 });
+
+describe("verifySession()", () => {
+  it("preserves authenticated state on transient errors and does not clear authenticated before returning invalid", async () => {
+    getSession.mockResolvedValueOnce(session("u1"));
+    const auth = useAuth();
+    await auth.check();
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    getSession.mockRejectedValueOnce(new Error("network"));
+    expect(await auth.verifySession()).toBe("error");
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    getSession.mockResolvedValueOnce({ data: null, error: { message: "503", status: 503 } });
+    expect(await auth.verifySession()).toBe("error");
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    getSession.mockResolvedValueOnce({ data: null, error: null });
+    expect(await auth.verifySession()).toBe("invalid");
+    expect(auth.isAuthenticated.value).toBe(true);
+  });
+
+  it("preserves authenticated state on transient refresh errors but clears on 401", async () => {
+    getSession.mockResolvedValueOnce(session("u1"));
+    const auth = useAuth();
+    await auth.check();
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    getSession.mockResolvedValueOnce({ data: null, error: { message: "503", status: 503 } });
+    await auth.refresh();
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    getSession.mockRejectedValueOnce(new Error("network"));
+    await auth.refresh();
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    getSession.mockResolvedValueOnce({ data: null, error: { message: "Unauthorized", status: 401 } });
+    await auth.refresh();
+    expect(auth.isAuthenticated.value).toBe(false);
+  });
+
+  it("logout({ localOnly: true }) clears local state without calling signOut", async () => {
+    getSession.mockResolvedValueOnce(session("u1"));
+    const auth = useAuth();
+    await auth.check();
+    expect(auth.isAuthenticated.value).toBe(true);
+
+    signOut.mockClear();
+    await auth.logout({ localOnly: true });
+    expect(auth.isAuthenticated.value).toBe(false);
+    expect(signOut).not.toHaveBeenCalled();
+  });
+});

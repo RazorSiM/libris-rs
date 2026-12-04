@@ -2,6 +2,7 @@ pub mod dto;
 pub mod handlers;
 pub mod middleware;
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Router;
@@ -18,7 +19,9 @@ use crate::http::handlers::{
     admin_users, app_passwords, auth, books, credentials, dashboard, hardcover, health, inbox, jobs, kosync, library,
     opds, openapi, reading_status, search, series, settings, setup, spa, stats,
 };
-use crate::http::middleware::{cors_layer, nosniff_layer, with_rate_limit};
+use crate::http::middleware::{
+    RateLimiterRegistry, cors_layer, nosniff_layer, with_rate_limit, with_router_rate_limit,
+};
 use crate::realtime::sse;
 use crate::state::AppState;
 
@@ -61,7 +64,6 @@ fn base_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(auth::sign_out))
         .routes(routes!(auth::session))
         .routes(routes!(auth::update_profile))
-        .routes(routes!(auth::change_password))
         .routes(routes!(auth::list_sessions, auth::revoke_other_sessions))
         .routes(routes!(auth::revoke_session))
         .routes(routes!(app_passwords::index))
@@ -116,29 +118,65 @@ fn base_openapi_router() -> OpenApiRouter<AppState> {
         .routes(routes!(hardcover::sync_log))
 }
 
-fn build_openapi_router(state: &AppState) -> OpenApiRouter<AppState> {
-    let trust_proxy = state.config.trust_proxy_headers || !state.config.trusted_proxies.is_empty();
+fn build_openapi_router(state: &AppState, registry: &mut RateLimiterRegistry) -> OpenApiRouter<AppState> {
+    let trust_proxy = state.config.trust_proxy_headers;
+    let trusted_proxies = Arc::new(state.config.trusted_proxies.clone());
     let is_testing = state.config.app_env.is_testing() || cfg!(test);
 
     let setup_post_router = OpenApiRouter::new().routes(routes!(setup::store));
     let setup_post_router = if is_testing {
         setup_post_router
     } else {
-        with_rate_limit(setup_post_router, 30, Duration::from_secs(3600), trust_proxy)
+        with_rate_limit(
+            setup_post_router,
+            30,
+            Duration::from_secs(3600),
+            trust_proxy,
+            Arc::clone(&trusted_proxies),
+            registry,
+        )
     };
 
     let sign_in_router = OpenApiRouter::new().routes(routes!(auth::sign_in));
     let sign_in_router = if is_testing {
         sign_in_router
     } else {
-        with_rate_limit(sign_in_router, 30, Duration::from_secs(60), trust_proxy)
+        with_rate_limit(
+            sign_in_router,
+            30,
+            Duration::from_secs(60),
+            trust_proxy,
+            Arc::clone(&trusted_proxies),
+            registry,
+        )
+    };
+
+    let change_pw_router = OpenApiRouter::new().routes(routes!(auth::change_password));
+    let change_pw_router = if is_testing {
+        change_pw_router
+    } else {
+        with_rate_limit(
+            change_pw_router,
+            10,
+            Duration::from_secs(60),
+            trust_proxy,
+            Arc::clone(&trusted_proxies),
+            registry,
+        )
     };
 
     let app_pw_post_router = OpenApiRouter::new().routes(routes!(app_passwords::store));
     let app_pw_post_router = if is_testing {
         app_pw_post_router
     } else {
-        with_rate_limit(app_pw_post_router, 30, Duration::from_secs(3600), trust_proxy)
+        with_rate_limit(
+            app_pw_post_router,
+            30,
+            Duration::from_secs(3600),
+            trust_proxy,
+            trusted_proxies,
+            registry,
+        )
     };
 
     let upload_router = OpenApiRouter::new()
@@ -148,6 +186,7 @@ fn build_openapi_router(state: &AppState) -> OpenApiRouter<AppState> {
     base_openapi_router()
         .merge(setup_post_router)
         .merge(sign_in_router)
+        .merge(change_pw_router)
         .merge(app_pw_post_router)
         .merge(upload_router)
 }
@@ -156,6 +195,7 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
     let (_, spec) = base_openapi_router()
         .routes(routes!(setup::store))
         .routes(routes!(auth::sign_in))
+        .routes(routes!(auth::change_password))
         .routes(routes!(app_passwords::store))
         .routes(routes!(inbox::upload))
         .split_for_parts();
@@ -163,8 +203,14 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
 }
 
 pub fn build_router(state: AppState) -> Router {
-    let (api_router, _openapi) = build_openapi_router(&state).split_for_parts();
-    let trust_proxy = state.config.trust_proxy_headers || !state.config.trusted_proxies.is_empty();
+    build_router_with_cleanup(state).0
+}
+
+pub fn build_router_with_cleanup(state: AppState) -> (Router, RateLimiterRegistry) {
+    let mut registry = RateLimiterRegistry::default();
+    let (api_router, _openapi) = build_openapi_router(&state, &mut registry).split_for_parts();
+    let trust_proxy = state.config.trust_proxy_headers;
+    let trusted_proxies = Arc::new(state.config.trusted_proxies.clone());
     let is_testing = state.config.app_env.is_testing() || cfg!(test);
 
     // SSE realtime stream + CSRF-protected /api routes.
@@ -189,30 +235,24 @@ pub fn build_router(state: AppState) -> Router {
         .route("/covers/{id}", get(opds::cover))
         .route("/download/{fileId}", get(opds::download));
 
-    // KOReader KoSync protocol (stateless)
-    let kosync_auth_router = Router::new().route("/users/auth", get(kosync::auth_get).post(kosync::auth_post));
-    let kosync_auth_router = if is_testing {
-        kosync_auth_router
-    } else {
-        let secs_per_token = (60.0_f64 / 30.0).max(0.05);
-        let cfg = std::sync::Arc::new(
-            tower_governor::governor::GovernorConfigBuilder::default()
-                .per_millisecond((secs_per_token * 1000.0) as u64)
-                .burst_size(30)
-                .key_extractor(crate::http::middleware::LibrisIpKeyExtractor {
-                    trust_proxy_headers: trust_proxy,
-                })
-                .finish()
-                .expect("valid governor config"),
-        );
-        kosync_auth_router.layer(tower_governor::GovernorLayer::new(cfg))
-    };
-
+    // KOReader KoSync protocol (stateless, rate-limited across all routes to prevent password brute-force)
     let kosync_router = Router::new()
-        .merge(kosync_auth_router)
+        .route("/users/auth", get(kosync::auth_get).post(kosync::auth_post))
         .route("/users/create", post(kosync::create_disabled))
         .route("/syncs/progress/{document}", get(kosync::get_progress))
         .route("/syncs/progress", put(kosync::put_progress));
+    let kosync_router = if is_testing {
+        kosync_router
+    } else {
+        with_router_rate_limit(
+            kosync_router,
+            60,
+            Duration::from_secs(60),
+            trust_proxy,
+            trusted_proxies,
+            &mut registry,
+        )
+    };
 
     let stateless = Router::new()
         .route("/up", get(health::live))
@@ -222,12 +262,14 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/opds", opds_router)
         .nest("/kosync", kosync_router);
 
-    Router::new()
+    let router = Router::new()
         .merge(api_with_sse)
         .merge(stateless)
         .fallback(spa::serve)
         .layer(cors_layer(&state.config))
         .layer(nosniff_layer())
         .layer(TraceLayer::new_for_http())
-        .with_state(state)
+        .with_state(state);
+
+    (router, registry)
 }

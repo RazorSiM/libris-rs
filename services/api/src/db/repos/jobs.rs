@@ -139,7 +139,7 @@ pub async fn list_jobs(
                 attempts, payload, created_at
          FROM jobs
          WHERE ($1::text IS NULL OR queue = $1) {status_sql}
-         ORDER BY created_at DESC
+         ORDER BY created_at DESC, id DESC
          LIMIT $2 OFFSET $3"
     );
     let rows = sqlx::query(&list_sql)
@@ -184,15 +184,43 @@ pub async fn retry_failed(pool: &PgPool, id: i64) -> AppResult<bool> {
     let job_type: String = row.try_get("job_type")?;
     let payload: serde_json::Value = row.try_get("payload")?;
 
+    let dedup_key = match job_type.as_str() {
+        "book_detected" => payload
+            .get("file_path")
+            .and_then(|v| v.as_str())
+            .map(|p| format!("book_detected:{p}")),
+        "book_parse_file" | "book_fetch_metadata" | "book_organize" => payload
+            .get("book_id")
+            .and_then(|v| v.as_str())
+            .map(|id| format!("{job_type}:{id}")),
+        _ => None,
+    };
+
     sqlx::query(
-        "INSERT INTO jobs (queue, job_type, payload, attempts, max_attempts, available_at, created_at)
-         VALUES ($1, $2, $3, 0, 3, now(), now())",
+        "INSERT INTO jobs (queue, job_type, payload, dedup_key, attempts, max_attempts, available_at, created_at)
+         VALUES ($1, $2, $3, $4, 0, 3, now(), now())
+         ON CONFLICT (queue, dedup_key) WHERE dedup_key IS NOT NULL DO NOTHING",
     )
     .bind(&queue)
     .bind(&job_type)
     .bind(&payload)
+    .bind(dedup_key.as_deref())
     .execute(&mut *tx)
     .await?;
+
+    if job_type == "book_detected"
+        && let Some(file_path) = payload.get("file_path").and_then(|v| v.as_str())
+    {
+        sqlx::query(
+            "UPDATE inbox_files
+             SET status = 'pending', last_error = NULL, failed_job_id = NULL, updated_at = now()
+             WHERE file_path = $1 AND failed_job_id = $2",
+        )
+        .bind(file_path)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
 
     sqlx::query("DELETE FROM failed_jobs WHERE id = $1")
         .bind(id)
@@ -237,13 +265,15 @@ pub async fn set_queue_paused(pool: &PgPool, queue: &str, paused: bool) -> AppRe
 }
 
 pub async fn clear_queue(pool: &PgPool, queue: &str) -> AppResult<()> {
+    let mut tx = pool.begin().await?;
     sqlx::query("DELETE FROM jobs WHERE queue = $1 AND reserved_at IS NULL")
         .bind(queue)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM failed_jobs WHERE queue = $1")
         .bind(queue)
-        .execute(pool)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     Ok(())
 }

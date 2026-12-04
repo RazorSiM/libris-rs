@@ -1,5 +1,7 @@
 import { client } from "@libris/api-client";
 import { reportSessionInvalidated } from "~/lib/session-invalidation";
+import { verifyCurrentSession } from "~/lib/session-rescope";
+import { isRotatingSession, sessionRotationSettled } from "~/lib/session-rotation";
 
 export class ApiError extends Error {
   constructor(
@@ -38,7 +40,15 @@ export function ensureApiClientConfigured() {
         pathname = request.url;
       }
       if (!SELF_INFLICTED_401_PATHS.has(pathname)) {
-        reportSessionInvalidated();
+        void (async () => {
+          if (isRotatingSession()) {
+            await sessionRotationSettled();
+          }
+          const outcome = await verifyCurrentSession();
+          if (outcome === "invalid") {
+            reportSessionInvalidated();
+          }
+        })();
       }
     }
     return response;

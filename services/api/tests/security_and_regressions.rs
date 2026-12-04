@@ -1,6 +1,5 @@
 mod common;
 
-use app::crypto::session_tag;
 use app::realtime::RealtimeEvent;
 use axum::body::Body;
 use axum::http::{Request, StatusCode, header};
@@ -117,7 +116,7 @@ async fn sse_events_auth_fanout_and_session_closed(pool: PgPool) {
     assert!(body.frame().await.is_none(), "stream must close after session.closed");
 
     // Admin deduplication check: admin who is also owner gets event once
-    let (_, mut admin_rx) = app.state.sse.register(admin.id, true, session_tag("admin-sess"));
+    let (_, mut admin_rx) = app.state.sse.register(admin.id, true, "admin-sess".to_owned());
     app.state.sse.dispatch(RealtimeEvent::BookOrganized {
         user_id: admin.id,
         book_id: "book-admin".to_owned(),
@@ -258,4 +257,202 @@ async fn cli_all_sigterm_closes_active_sse_connection_and_exits_cleanly(pool: Pg
     .expect("join wait")
     .expect("api all must exit within 5s after SIGTERM");
     assert!(status.success(), "api all must exit cleanly on SIGTERM, got {status}");
+}
+
+#[sqlx::test]
+async fn sse_revalidate_closes_demoted_admin_expired_and_banned_streams(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let reader_keep = app.create_reader().await;
+    let reader_expire = app.create_reader().await;
+    let reader_ban = app.create_reader().await;
+
+    let admin_sid = app
+        .state
+        .sessions
+        .create(admin.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+    let keep_sid = app
+        .state
+        .sessions
+        .create(reader_keep.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+    let expire_sid = app
+        .state
+        .sessions
+        .create(reader_expire.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+    let ban_sid = app
+        .state
+        .sessions
+        .create(reader_ban.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+
+    let (_, mut admin_rx) = app.state.sse.register(admin.id, true, admin_sid);
+    let (_, mut keep_rx) = app.state.sse.register(reader_keep.id, false, keep_sid);
+    let (_, mut expire_rx) = app.state.sse.register(reader_expire.id, false, expire_sid.clone());
+    let (_, mut ban_rx) = app.state.sse.register(reader_ban.id, false, ban_sid);
+    assert_eq!(app.state.sse.client_count(), 4);
+
+    // Mutate DB directly without publishing any NOTIFY.
+    sqlx::query("UPDATE users SET role = 'user' WHERE id = $1")
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE sessions SET expires_at = now() - interval '1 minute' WHERE id = $1")
+        .bind(&expire_sid)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE users SET banned = true WHERE id = $1")
+        .bind(reader_ban.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    app.state.sse.revalidate_all(&app.pool).await;
+
+    let admin_frame = admin_rx.try_recv().expect("demoted admin receives session.closed");
+    assert_eq!(admin_frame.event, "session.closed");
+    assert!(admin_frame.data.contains("rescoped"));
+    assert!(admin_frame.close_after);
+
+    let expire_frame = expire_rx.try_recv().expect("expired session receives session.closed");
+    assert_eq!(expire_frame.event, "session.closed");
+    assert!(expire_frame.data.contains("revoked"));
+    assert!(expire_frame.close_after);
+
+    let ban_frame = ban_rx.try_recv().expect("banned user receives session.closed");
+    assert_eq!(ban_frame.event, "session.closed");
+    assert!(ban_frame.data.contains("revoked"));
+    assert!(ban_frame.close_after);
+
+    assert!(keep_rx.try_recv().is_err(), "valid active stream must stay open");
+    assert_eq!(app.state.sse.client_count(), 1);
+}
+
+#[sqlx::test]
+async fn sse_listener_revalidates_periodically_without_notify(pool: PgPool) {
+    use std::time::Duration;
+
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let admin_sid = app
+        .state
+        .sessions
+        .create(admin.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+
+    let (_, mut admin_rx) = app.state.sse.register(admin.id, true, admin_sid);
+    let listener_task = app::realtime::sse::spawn_pg_listener_with_recheck_interval(
+        app.pool.clone(),
+        app.state.sse.clone(),
+        Duration::from_millis(50),
+    );
+
+    // Demote admin directly in SQL without sending any NOTIFY.
+    sqlx::query("UPDATE users SET role = 'user' WHERE id = $1")
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), admin_rx.recv())
+        .await
+        .expect("periodic revalidation must fire promptly")
+        .expect("session.closed frame");
+    assert_eq!(frame.event, "session.closed");
+    assert!(frame.data.contains("rescoped"));
+
+    listener_task.abort();
+    let _ = listener_task.await;
+}
+
+#[sqlx::test]
+async fn change_password_with_revoke_other_sessions_closes_old_session_sse_stream_immediately(pool: PgPool) {
+    use std::time::Duration;
+
+    let app = TestApp::new(pool);
+    let user = app.create_reader().await;
+
+    let listener_task = app::realtime::sse::spawn_pg_listener_with_recheck_interval(
+        app.pool.clone(),
+        app.state.sse.clone(),
+        Duration::from_secs(600),
+    );
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let old_sid = app
+        .state
+        .sessions
+        .create(user.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+    let (_, mut old_rx) = app.state.sse.register(user.id, false, old_sid.clone());
+
+    let signed_cookie = app.cookie_for_sid(&old_sid);
+    let resp = app
+        .post("/api/auth/change-password")
+        .header("cookie", signed_cookie)
+        .json(json!({
+            "currentPassword": "password",
+            "newPassword": "newpassword123",
+            "revokeOtherSessions": true,
+        }))
+        .send()
+        .await;
+    resp.assert_ok();
+
+    let frame = tokio::time::timeout(Duration::from_secs(2), old_rx.recv())
+        .await
+        .expect("old session SSE stream must close immediately on password rotation")
+        .expect("session.closed frame");
+    assert_eq!(frame.event, "session.closed");
+    assert!(frame.data.contains("revoked"));
+    assert!(frame.close_after);
+
+    listener_task.abort();
+    let _ = listener_task.await;
+}
+
+#[sqlx::test]
+async fn session_evict_others_only_evicts_target_user(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let user_a = app.create_reader().await;
+    let user_b = app.create_reader().await;
+
+    let sid_a1 = app
+        .state
+        .sessions
+        .create(user_a.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+    let sid_a2 = app
+        .state
+        .sessions
+        .create(user_a.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+    let sid_b1 = app
+        .state
+        .sessions
+        .create(user_b.id, Some("127.0.0.1"), Some("agent"))
+        .await
+        .unwrap();
+
+    app.state
+        .sessions
+        .destroy_others(user_a.id, &sid_a1)
+        .await
+        .unwrap();
+
+    assert!(app.state.sessions.read(&sid_a1).await.unwrap().is_some());
+    assert!(app.state.sessions.read(&sid_a2).await.unwrap().is_none());
+    assert!(app.state.sessions.read(&sid_b1).await.unwrap().is_some());
 }

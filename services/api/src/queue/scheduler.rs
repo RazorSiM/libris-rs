@@ -103,21 +103,66 @@ async fn execute_task_tx(tx: &mut Transaction<'_, Postgres>, task: &str) -> AppR
             .await?;
         }
         "hourly_maintenance" => {
-            sqlx::query("DELETE FROM failed_jobs WHERE failed_at < now() - interval '168 hours'")
-                .execute(&mut **tx)
-                .await?;
-            sqlx::query("DELETE FROM sessions WHERE expires_at < now()")
-                .execute(&mut **tx)
-                .await?;
-            sqlx::query(
-                "DELETE FROM upload_registry
-                 WHERE published_at IS NULL
-                   AND created_at < now() - interval '1 hour'",
+            QueueClient::enqueue_tx(
+                tx,
+                "db-maintenance",
+                "cleanup_stale_uploads",
+                json!({}),
+                Some("cleanup_stale_uploads"),
+                3,
             )
-            .execute(&mut **tx)
             .await?;
         }
         _ => {}
+    }
+    Ok(())
+}
+
+fn compiled_tasks() -> &'static Vec<(&'static ScheduledTask, Schedule)> {
+    static COMPILED: std::sync::OnceLock<Vec<(&'static ScheduledTask, Schedule)>> = std::sync::OnceLock::new();
+    COMPILED.get_or_init(|| {
+        TASKS
+            .iter()
+            .map(|task| {
+                let sched = Schedule::from_str(task.cron_expr).expect("valid cron expression");
+                (task, sched)
+            })
+            .collect()
+    })
+}
+
+async fn prune_hourly_tables(pool: &PgPool) -> AppResult<()> {
+    loop {
+        let deleted = sqlx::query(
+            "DELETE FROM failed_jobs
+             WHERE ctid IN (
+                 SELECT ctid FROM failed_jobs
+                 WHERE failed_at < now() - interval '168 hours'
+                 LIMIT 10000
+             )",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if deleted < 10_000 {
+            break;
+        }
+    }
+    loop {
+        let deleted = sqlx::query(
+            "DELETE FROM sessions
+             WHERE ctid IN (
+                 SELECT ctid FROM sessions
+                 WHERE expires_at < now()
+                 LIMIT 10000
+             )",
+        )
+        .execute(pool)
+        .await?
+        .rows_affected();
+        if deleted < 10_000 {
+            break;
+        }
     }
     Ok(())
 }
@@ -130,9 +175,9 @@ pub async fn tick_window(
     daily_catch_up: bool,
 ) -> AppResult<usize> {
     let mut executed = 0usize;
+    let mut ran_hourly_maintenance = false;
 
-    for task in TASKS {
-        let sched = Schedule::from_str(task.cron_expr).expect("valid cron expression");
+    for (task, sched) in compiled_tasks() {
         let lookback = if daily_catch_up && task.daily_catch_up {
             ChronoDuration::hours(24)
         } else {
@@ -146,6 +191,9 @@ pub async fn tick_window(
             }
             let mut tx = pool.begin().await?;
             if claim_slot_tx(&mut tx, task.name, slot).await? {
+                if task.name == "hourly_maintenance" {
+                    ran_hourly_maintenance = true;
+                }
                 execute_task_tx(&mut tx, task.name).await?;
                 tx.commit().await?;
                 executed += 1;
@@ -153,6 +201,10 @@ pub async fn tick_window(
                 tx.rollback().await?;
             }
         }
+    }
+
+    if ran_hourly_maintenance {
+        prune_hourly_tables(pool).await?;
     }
 
     Ok(executed)

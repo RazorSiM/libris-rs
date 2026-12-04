@@ -10,7 +10,9 @@ pub use book_fetch_metadata::BookFetchMetadataJob;
 pub use book_organize::BookOrganizeJob;
 pub use book_parse_file::BookParseFileJob;
 pub use hardcover_sync::HardcoverSyncJob;
-pub use maintenance::{CleanupOrphanedFilesJob, CleanupStaleInboxJob, ProgressHistoryCleanupJob};
+pub use maintenance::{
+    CleanupOrphanedFilesJob, CleanupStaleInboxJob, CleanupStaleUploadsJob, ProgressHistoryCleanupJob,
+};
 
 use crate::error::{AppError, AppResult};
 use crate::queue::JobContext;
@@ -44,6 +46,7 @@ pub async fn dispatch_job(ctx: &JobContext, job_type: &str, payload: serde_json:
         }
         "progress_history_cleanup" => ProgressHistoryCleanupJob.handle(ctx).await,
         "cleanup_stale_inbox" => CleanupStaleInboxJob.handle(ctx).await,
+        "cleanup_stale_uploads" => CleanupStaleUploadsJob.handle(ctx).await,
         "cleanup_orphaned_files" => CleanupOrphanedFilesJob.handle(ctx).await,
         other => Err(AppError::Internal(format!("Unknown job_type: {other}"))),
     }

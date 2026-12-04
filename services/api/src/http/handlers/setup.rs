@@ -66,6 +66,10 @@ pub async fn store(State(state): State<AppState>, Json(body): Json<SetupRequest>
         ));
     }
 
+    if users::any_user_exists(&state.pool).await? {
+        return Err(AppError::Conflict("Setup has already been completed".into()));
+    }
+
     let password_hash = hash_password(body.password, state.keys.argon2_params.clone()).await?;
     let Some(user) = users::create_initial_admin(&state.pool, &name, &email, &password_hash).await? else {
         return Err(AppError::Conflict("Setup has already been completed".into()));

@@ -196,5 +196,6 @@ describe("session recovery", () => {
     reportSessionInvalidated();
     await settle();
     expect(replace).toHaveBeenCalledTimes(3);
+    expect(logout).toHaveBeenCalledWith({ localOnly: true });
   });
 });

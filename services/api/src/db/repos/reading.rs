@@ -30,13 +30,42 @@ pub struct DeviceProgressRow {
     pub updated_at: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum ReadingSortField {
+    Recent,
+    Title,
+    Author,
+    Progress,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReadingSort {
+    pub field: ReadingSortField,
+    pub asc: bool,
+}
+
+impl ReadingSort {
+    fn order_sql(self) -> &'static str {
+        match (self.field, self.asc) {
+            (ReadingSortField::Recent, false) => "last_activity DESC NULLS LAST",
+            (ReadingSortField::Recent, true) => "last_activity ASC NULLS LAST",
+            (ReadingSortField::Title, true) => "title ASC NULLS LAST, created_at DESC",
+            (ReadingSortField::Title, false) => "title DESC NULLS LAST, created_at DESC",
+            (ReadingSortField::Author, true) => "author ASC NULLS LAST, created_at DESC",
+            (ReadingSortField::Author, false) => "author DESC NULLS LAST, created_at DESC",
+            (ReadingSortField::Progress, false) => "max_pct DESC, created_at DESC",
+            (ReadingSortField::Progress, true) => "max_pct ASC, created_at DESC",
+        }
+    }
+}
+
 pub async fn get_book_progress_summary(pool: &PgPool, user_id: i64, book_uuid: Uuid) -> AppResult<BookProgressSummary> {
     let (agg_row, prog_row) = tokio::try_join!(
         sqlx::query(
             "SELECT manual_status::text AS manual_status,
                     external_status::text AS external_status,
-                    to_char(manual_started_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS started_at,
-                    to_char(manual_finished_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at,
+                    to_char(COALESCE(manual_started_at, started_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS started_at,
+                    to_char(COALESCE(manual_finished_at, finished_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS finished_at,
                     to_char(manual_paused_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS paused_at
              FROM reading_aggregate WHERE user_id = $1 AND book_id = $2 LIMIT 1",
         )
@@ -44,31 +73,62 @@ pub async fn get_book_progress_summary(pool: &PgPool, user_id: i64, book_uuid: U
         .bind(book_uuid)
         .fetch_optional(pool),
         sqlx::query(
-            "SELECT COALESCE(MAX(percentage::float8), 0) AS pct,
-                    (MAX(updated_at) IS NOT NULL AND MAX(updated_at) < now() - interval '30 days') AS is_stale,
-                    (SELECT device FROM reading_progress WHERE user_id = $1 AND book_id = $2 ORDER BY updated_at DESC LIMIT 1) AS last_device,
-                    (SELECT timestamp FROM reading_progress WHERE user_id = $1 AND book_id = $2 ORDER BY updated_at DESC LIMIT 1) AS last_timestamp
-             FROM reading_progress WHERE user_id = $1 AND book_id = $2",
+            "SELECT COALESCE(MAX(rp.percentage::float8), 0) AS pct,
+                    (MAX(rp.updated_at) IS NOT NULL AND MAX(rp.updated_at) < now() - interval '30 days') AS is_stale,
+                    MAX(latest.device) AS last_device,
+                    MAX(latest.timestamp) AS last_timestamp
+             FROM reading_progress rp
+             LEFT JOIN LATERAL (
+                 SELECT device, timestamp
+                 FROM reading_progress
+                 WHERE user_id = $1 AND book_id = $2
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT 1
+             ) latest ON true
+             WHERE rp.user_id = $1 AND rp.book_id = $2",
         )
         .bind(user_id)
         .bind(book_uuid)
         .fetch_optional(pool),
     )?;
 
-    let manual_status: Option<String> = agg_row.as_ref().and_then(|r| r.try_get("manual_status").ok().flatten());
-    let external_status: Option<String> = agg_row
-        .as_ref()
-        .and_then(|r| r.try_get("external_status").ok().flatten());
-    let started_at: Option<String> = agg_row.as_ref().and_then(|r| r.try_get("started_at").ok().flatten());
-    let finished_at: Option<String> = agg_row.as_ref().and_then(|r| r.try_get("finished_at").ok().flatten());
-    let paused_at: Option<String> = agg_row.as_ref().and_then(|r| r.try_get("paused_at").ok().flatten());
+    let manual_status: Option<String> = match agg_row.as_ref() {
+        Some(r) => r.try_get("manual_status")?,
+        None => None,
+    };
+    let external_status: Option<String> = match agg_row.as_ref() {
+        Some(r) => r.try_get("external_status")?,
+        None => None,
+    };
+    let started_at: Option<String> = match agg_row.as_ref() {
+        Some(r) => r.try_get("started_at")?,
+        None => None,
+    };
+    let finished_at: Option<String> = match agg_row.as_ref() {
+        Some(r) => r.try_get("finished_at")?,
+        None => None,
+    };
+    let paused_at: Option<String> = match agg_row.as_ref() {
+        Some(r) => r.try_get("paused_at")?,
+        None => None,
+    };
 
-    let percentage: f64 = prog_row.as_ref().and_then(|r| r.try_get("pct").ok()).unwrap_or(0.0);
-    let is_stale: Option<bool> = prog_row.as_ref().and_then(|r| r.try_get("is_stale").ok().flatten());
-    let last_device: Option<String> = prog_row.as_ref().and_then(|r| r.try_get("last_device").ok().flatten());
-    let last_timestamp: Option<i64> = prog_row
-        .as_ref()
-        .and_then(|r| r.try_get("last_timestamp").ok().flatten());
+    let percentage: f64 = match prog_row.as_ref() {
+        Some(r) => r.try_get("pct")?,
+        None => 0.0,
+    };
+    let is_stale: Option<bool> = match prog_row.as_ref() {
+        Some(r) => r.try_get("is_stale")?,
+        None => None,
+    };
+    let last_device: Option<String> = match prog_row.as_ref() {
+        Some(r) => r.try_get("last_device")?,
+        None => None,
+    };
+    let last_timestamp: Option<i64> = match prog_row.as_ref() {
+        Some(r) => r.try_get("last_timestamp")?,
+        None => None,
+    };
 
     let last_updated = is_stale.map(|stale| {
         if stale {
@@ -178,12 +238,14 @@ pub async fn clear_manual_reading_status(pool: &PgPool, user_id: i64, book_uuid:
     Ok(())
 }
 
-const EFFECTIVE_STATUS_EXPR: &str = "
+pub const EFFECTIVE_STATUS_EXPR: &str = "
     COALESCE(
         ra.manual_status::text,
         CASE
             WHEN COALESCE(rp.max_pct, 0) >= 0.95 THEN 'finished'
-            WHEN rp.last_updated_at IS NOT NULL AND rp.last_updated_at < now() - interval '30 days' THEN 'paused'
+            WHEN COALESCE(rp.max_pct, 0) > 0
+                 AND rp.last_updated_at IS NOT NULL
+                 AND rp.last_updated_at < now() - interval '30 days' THEN 'paused'
             WHEN COALESCE(rp.max_pct, 0) > 0 THEN 'reading'
             WHEN ra.external_status IS NOT NULL THEN ra.external_status::text
             ELSE 'unread'
@@ -235,12 +297,28 @@ pub async fn list_by_reading_status(
     user_id: i64,
     status: &str,
     search: Option<&str>,
-    order_clause: &str,
+    sort: ReadingSort,
     limit: i64,
     offset: i64,
 ) -> AppResult<(Vec<ReadingShelfRow>, i64)> {
     let like_search = search.map(|s| format!("%{}%", escape_like(s)));
-    let cte = format!(
+    let order_clause = sort.order_sql();
+    let count_cte = format!(
+        "WITH user_prog AS (
+             SELECT book_id, MAX(percentage) AS max_pct, MAX(updated_at) AS last_updated_at
+             FROM reading_progress
+             WHERE user_id = $1 AND book_id IS NOT NULL
+             GROUP BY book_id
+         )
+         SELECT count(*)
+         FROM books b
+         LEFT JOIN reading_aggregate ra ON ra.book_id = b.id AND ra.user_id = $1
+         LEFT JOIN user_prog rp ON rp.book_id = b.id
+         WHERE b.status = 'organized'
+           AND ($3::text IS NULL OR b.title ILIKE $3 ESCAPE '\\' OR b.author ILIKE $3 ESCAPE '\\')
+           AND ({EFFECTIVE_STATUS_EXPR}) = $2"
+    );
+    let list_cte = format!(
         "WITH user_prog AS (
              SELECT book_id, MAX(percentage) AS max_pct, MAX(updated_at) AS last_updated_at
              FROM reading_progress
@@ -251,7 +329,7 @@ pub async fn list_by_reading_status(
              SELECT DISTINCT ON (book_id) book_id, device
              FROM reading_progress
              WHERE user_id = $1 AND book_id IS NOT NULL
-             ORDER BY book_id, updated_at DESC
+             ORDER BY book_id, updated_at DESC, id DESC
          ),
          filtered AS (
              SELECT {BOOK_SELECT_COLS},
@@ -270,12 +348,11 @@ pub async fn list_by_reading_status(
          )"
     );
 
-    let count_sql = format!("{cte} SELECT count(*) FROM filtered WHERE effective_status = $2");
     let list_sql =
-        format!("{cte} SELECT * FROM filtered WHERE effective_status = $2 ORDER BY {order_clause} LIMIT $4 OFFSET $5");
+        format!("{list_cte} SELECT * FROM filtered WHERE effective_status = $2 ORDER BY {order_clause} LIMIT $4 OFFSET $5");
 
     let (total, rows) = tokio::try_join!(
-        sqlx::query_scalar::<_, i64>(&count_sql)
+        sqlx::query_scalar::<_, i64>(&count_cte)
             .bind(user_id)
             .bind(status)
             .bind(&like_search)
@@ -372,6 +449,7 @@ pub async fn upsert_kosync_progress(pool: &PgPool, upd: KosyncProgressUpdate<'_>
             SELECT book_id
             FROM book_files
             WHERE content_hash = $1 OR original_content_hash = $1 OR checksum = $1
+            ORDER BY created_at DESC, id DESC
             LIMIT 1
          )
          INSERT INTO reading_progress (book_id, user_id, document, device, device_id, progress, percentage, timestamp)

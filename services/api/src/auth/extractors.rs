@@ -51,29 +51,30 @@ pub fn extract_app_password_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-pub fn extract_client_ip(headers: &HeaderMap, state: &AppState) -> Option<String> {
-    if state.config.trust_proxy_headers || !state.config.trusted_proxies.is_empty() {
-        if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-            && let Some(first) = fwd.split(',').next().map(str::trim).filter(|s| !s.is_empty())
-        {
-            return Some(first.to_owned());
-        }
-        if let Some(real) = headers
-            .get("x-real-ip")
-            .and_then(|v| v.to_str().ok())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            return Some(real.to_owned());
-        }
-    }
-    None
+pub fn extract_client_ip(headers: &HeaderMap, peer_ip: Option<std::net::IpAddr>, state: &AppState) -> Option<String> {
+    crate::http::middleware::resolve_client_ip(
+        headers,
+        peer_ip,
+        state.config.trust_proxy_headers,
+        &state.config.trusted_proxies,
+    )
+    .map(|ip| ip.to_string())
+}
+
+fn api_key_touch_cache() -> &'static moka::future::Cache<String, ()> {
+    static CACHE: std::sync::OnceLock<moka::future::Cache<String, ()>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| {
+        moka::future::Cache::builder()
+            .max_capacity(4096)
+            .time_to_live(std::time::Duration::from_secs(60))
+            .build()
+    })
 }
 
 async fn find_user_by_api_key(pool: &PgPool, raw_token: &str) -> Result<Option<User>, AppError> {
     let key_hash = hash_api_key(raw_token);
     let row = sqlx::query(
-        "SELECT u.id,
+        "SELECT u.*,
                 (k.last_used_at IS NULL OR k.last_used_at < now() - interval '60 seconds') AS needs_touch
          FROM api_keys k
          JOIN users u ON u.id = k.user_id
@@ -87,10 +88,11 @@ async fn find_user_by_api_key(pool: &PgPool, raw_token: &str) -> Result<Option<U
     let Some(row) = row else {
         return Ok(None);
     };
-    let user_id: i64 = row.try_get("id")?;
     let needs_touch: bool = row.try_get("needs_touch")?;
+    let user = sqlx::FromRow::from_row(&row)?;
 
-    if needs_touch {
+    if needs_touch && api_key_touch_cache().get(&key_hash).await.is_none() {
+        api_key_touch_cache().insert(key_hash.clone(), ()).await;
         let pool_bg = pool.clone();
         let hash_bg = key_hash;
         tokio::spawn(async move {
@@ -101,11 +103,7 @@ async fn find_user_by_api_key(pool: &PgPool, raw_token: &str) -> Result<Option<U
         });
     }
 
-    let user = sqlx::query_as::<_, User>("SELECT * FROM users WHERE id = $1 LIMIT 1")
-        .bind(user_id)
-        .fetch_optional(pool)
-        .await?;
-    Ok(user)
+    Ok(Some(user))
 }
 
 async fn resolve_session_user(parts: &Parts, state: &AppState) -> Result<Option<(User, String)>, AppError> {
@@ -137,7 +135,11 @@ async fn resolve_session_user(parts: &Parts, state: &AppState) -> Result<Option<
         return Ok(None);
     }
 
-    let ip = extract_client_ip(&parts.headers, state);
+    let peer_ip = parts
+        .extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|c| c.0.ip());
+    let ip = extract_client_ip(&parts.headers, peer_ip, state);
     let ua = parts
         .headers
         .get(USER_AGENT)
@@ -251,7 +253,15 @@ impl FromRequestParts<AppState> for OpdsUser {
 
         match find_user_by_api_key(&state.pool, password).await {
             Ok(Some(user)) if !user.banned => Ok(Self(user)),
-            _ => Err(unauth()),
+            Ok(_) => Err(unauth()),
+            Err(err) => {
+                tracing::error!(error = %err, "OPDS authentication database query failed");
+                Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    [("Content-Type", "text/plain")],
+                    "Service Unavailable",
+                ))
+            }
         }
     }
 }

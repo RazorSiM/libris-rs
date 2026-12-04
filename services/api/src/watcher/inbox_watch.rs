@@ -2,14 +2,16 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime};
+use std::time::Duration;
 
 use notify::{EventKind, RecursiveMode, Watcher};
 use serde_json::json;
+use sqlx::Row;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
 use crate::config::AppConfig;
+use crate::db::repos::books::{self as books_repo, InboxFileFingerprint};
 use crate::error::{AppError, AppResult};
 use crate::queue::{QueueClient, wait_for_shutdown};
 
@@ -21,20 +23,16 @@ struct PendingEntry {
     attempts: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FileFingerprint {
-    len: u64,
-    modified: Option<SystemTime>,
-    #[cfg(unix)]
-    dev: u64,
-    #[cfg(unix)]
-    ino: u64,
+struct DurableInboxRecord {
+    fp: InboxFileFingerprint,
+    status: String,
+    failed_job_id: Option<i64>,
 }
 
 #[derive(Default)]
 pub struct InboxReconciler {
     pending: HashMap<PathBuf, PendingEntry>,
-    submitted: HashMap<PathBuf, FileFingerprint>,
+    submitted: HashMap<PathBuf, InboxFileFingerprint>,
 }
 
 impl InboxReconciler {
@@ -66,28 +64,131 @@ impl InboxReconciler {
                 }
             };
 
+        let active_jobs: HashSet<String> = match sqlx::query_scalar::<_, String>(
+            "SELECT payload->>'file_path'
+             FROM jobs
+             WHERE queue = 'book-detected' AND payload ? 'file_path'",
+        )
+        .fetch_all(queue.pool())
+        .await
+        {
+            Ok(paths) => paths.into_iter().collect(),
+            Err(err) => {
+                tracing::warn!("Inbox active-jobs query failed: {err}");
+                return;
+            }
+        };
+
+        let durable_rows = match sqlx::query(
+            "SELECT file_path, file_size, mtime_secs, mtime_nanos, dev, ino, status, failed_job_id
+             FROM inbox_files",
+        )
+        .fetch_all(queue.pool())
+        .await
+        {
+            Ok(rows) => rows,
+            Err(err) => {
+                tracing::warn!("Inbox durable state query failed: {err}");
+                return;
+            }
+        };
+
+        let mut durable: HashMap<String, DurableInboxRecord> = HashMap::with_capacity(durable_rows.len());
+        for row in durable_rows {
+            let Ok(file_path) = row.try_get::<String, _>("file_path") else {
+                continue;
+            };
+            let Ok(status) = row.try_get::<String, _>("status") else {
+                continue;
+            };
+            durable.insert(
+                file_path,
+                DurableInboxRecord {
+                    fp: InboxFileFingerprint {
+                        file_size: row.try_get("file_size").unwrap_or(0),
+                        mtime_secs: row.try_get("mtime_secs").unwrap_or(None),
+                        mtime_nanos: row.try_get("mtime_nanos").unwrap_or(None),
+                        dev: row.try_get("dev").unwrap_or(None),
+                        ino: row.try_get("ino").unwrap_or(None),
+                    },
+                    status,
+                    failed_job_id: row.try_get("failed_job_id").unwrap_or(None),
+                },
+            );
+        }
+
         let Ok(mut entries) = tokio::fs::read_dir(&canonical_inbox).await else {
             return;
         };
 
         let mut present = HashSet::new();
+        let mut present_strs = HashSet::new();
         let now = Instant::now();
-        while let Ok(Some(entry)) = entries.next_entry().await {
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Inbox directory read failed during reconciliation; skipping prune");
+                    return;
+                }
+            };
             let path = entry.path();
             let Some(fp) = epub_fingerprint(&path).await else {
                 continue;
             };
             present.insert(path.clone());
-            let p_str = path.to_string_lossy();
-            if known.contains(p_str.as_ref()) {
+            let p_str = path.to_string_lossy().to_string();
+            present_strs.insert(p_str.clone());
+
+            if known.contains(&p_str) {
                 continue;
             }
-            if self.submitted.get(&path) == Some(&fp) {
-                continue;
+
+            if let Some(rec) = durable.get(&p_str)
+                && rec.fp == fp
+            {
+                let should_skip = match rec.status.as_str() {
+                    "ingested" | "skipped" => true,
+                    "pending" => active_jobs.contains(&p_str),
+                    "failed" => rec.failed_job_id.is_some(),
+                    _ => false,
+                };
+                if should_skip {
+                    self.submitted.insert(path, fp);
+                    continue;
+                }
             }
+
+            self.submitted.remove(&path);
             self.pending
                 .entry(path)
                 .or_insert(PendingEntry { due: now, attempts: 0 });
+        }
+
+        for (p, rec) in &durable {
+            if present_strs.contains(p) {
+                continue;
+            }
+            if matches!(tokio::fs::try_exists(Path::new(p)).await, Ok(false)) {
+                let _ = sqlx::query(
+                    "DELETE FROM inbox_files
+                     WHERE file_path = $1
+                       AND file_size = $2
+                       AND mtime_secs IS NOT DISTINCT FROM $3
+                       AND mtime_nanos IS NOT DISTINCT FROM $4
+                       AND dev IS NOT DISTINCT FROM $5
+                       AND ino IS NOT DISTINCT FROM $6",
+                )
+                .bind(p)
+                .bind(rec.fp.file_size)
+                .bind(rec.fp.mtime_secs)
+                .bind(rec.fp.mtime_nanos)
+                .bind(rec.fp.dev)
+                .bind(rec.fp.ino)
+                .execute(queue.pool())
+                .await;
+            }
         }
 
         self.submitted.retain(|p, _| present.contains(p));
@@ -117,16 +218,67 @@ impl InboxReconciler {
 
             let p_str = path.to_string_lossy().to_string();
             let dedup = format!("book_detected:{p_str}");
-            match queue
-                .enqueue(
+            let outcome = async {
+                let mut tx = queue.pool().begin().await?;
+                let in_book_files: bool =
+                    sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM book_files WHERE inbox_path = $1)")
+                        .bind(&p_str)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                if in_book_files {
+                    tx.rollback().await?;
+                    return Ok::<_, AppError>(Some(false));
+                }
+
+                let existing = sqlx::query(
+                    "SELECT file_size, mtime_secs, mtime_nanos, dev, ino, status, failed_job_id
+                     FROM inbox_files
+                     WHERE file_path = $1
+                     FOR UPDATE",
+                )
+                .bind(&p_str)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some(row) = existing {
+                    let rec_fp = InboxFileFingerprint {
+                        file_size: row.try_get("file_size").unwrap_or(0),
+                        mtime_secs: row.try_get("mtime_secs").unwrap_or(None),
+                        mtime_nanos: row.try_get("mtime_nanos").unwrap_or(None),
+                        dev: row.try_get("dev").unwrap_or(None),
+                        ino: row.try_get("ino").unwrap_or(None),
+                    };
+                    let status: String = row.try_get("status").unwrap_or_default();
+                    let failed_job_id: Option<i64> = row.try_get("failed_job_id").unwrap_or(None);
+                    let already_handled = rec_fp == fp
+                        && matches!(status.as_str(), "ingested" | "skipped")
+                        || (rec_fp == fp && status == "failed" && failed_job_id.is_some());
+                    if already_handled {
+                        tx.rollback().await?;
+                        return Ok(Some(false));
+                    }
+                }
+
+                let enq = QueueClient::enqueue_tx(
+                    &mut tx,
                     "book-detected",
                     "book_detected",
-                    json!({ "file_path": p_str }),
+                    json!({ "file_path": p_str, "fingerprint": fp }),
                     Some(&dedup),
                     3,
                 )
-                .await
-            {
+                .await?;
+                if enq.is_some() {
+                    books_repo::record_inbox_file_pending_tx(&mut tx, &p_str, fp, None, true).await?;
+                    tx.commit().await?;
+                    Ok(Some(true))
+                } else {
+                    tx.rollback().await?;
+                    Ok(None)
+                }
+            }
+            .await;
+
+            match outcome {
                 Ok(Some(_)) => {
                     self.pending.remove(&path);
                     self.submitted.insert(path, fp);
@@ -201,6 +353,7 @@ pub async fn run(config: AppConfig, queue: QueueClient, mut shutdown: watch::Rec
     reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     reconcile_tick.tick().await;
 
+    let mut notify_open = true;
     loop {
         if *shutdown.borrow() {
             tracing::info!("Stopping inbox watcher");
@@ -211,20 +364,26 @@ pub async fn run(config: AppConfig, queue: QueueClient, mut shutdown: watch::Rec
                 tracing::info!("Stopping inbox watcher");
                 break;
             }
-            Some(event) = rx.recv() => {
-                match event.kind {
-                    EventKind::Create(_) | EventKind::Modify(_) => {
-                        let due = Instant::now() + DEBOUNCE_DELAY;
-                        for path in event.paths {
-                            reconciler.mark_event(path, due);
+            maybe_event = rx.recv(), if notify_open => {
+                match maybe_event {
+                    Some(event) => match event.kind {
+                        EventKind::Create(_) | EventKind::Modify(_) => {
+                            let due = Instant::now() + DEBOUNCE_DELAY;
+                            for path in event.paths {
+                                reconciler.mark_event(path, due);
+                            }
                         }
-                    }
-                    EventKind::Remove(_) => {
-                        for path in event.paths {
-                            reconciler.mark_removed(&path);
+                        EventKind::Remove(_) => {
+                            for path in event.paths {
+                                reconciler.mark_removed(&path);
+                            }
                         }
+                        _ => {}
+                    },
+                    None => {
+                        tracing::error!("Filesystem notify channel closed; falling back to periodic inbox reconciliation");
+                        notify_open = false;
                     }
-                    _ => {}
                 }
             }
             _ = reconcile_tick.tick() => {
@@ -254,22 +413,13 @@ fn is_candidate_epub(path: &Path) -> bool {
         .is_some_and(|s| s.eq_ignore_ascii_case("epub"))
 }
 
-async fn epub_fingerprint(path: &Path) -> Option<FileFingerprint> {
+async fn epub_fingerprint(path: &Path) -> Option<InboxFileFingerprint> {
     if !is_candidate_epub(path) {
         return None;
     }
-    let meta = tokio::fs::metadata(path).await.ok()?;
-    if !meta.is_file() {
+    let meta = tokio::fs::symlink_metadata(path).await.ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
         return None;
     }
-    #[cfg(unix)]
-    use std::os::unix::fs::MetadataExt;
-    Some(FileFingerprint {
-        len: meta.len(),
-        modified: meta.modified().ok(),
-        #[cfg(unix)]
-        dev: meta.dev(),
-        #[cfg(unix)]
-        ino: meta.ino(),
-    })
+    Some(books_repo::fingerprint_from_metadata(&meta))
 }

@@ -224,9 +224,13 @@ pub async fn status(
         }));
     }
 
-    let db_start = Instant::now();
-    let (db_ok, inbox_ok, library_ok, meta_enabled, sync_enabled, q_res, f_res) = tokio::join!(
-        db::check_health(&state.pool),
+    let ((db_ok, db_latency), inbox_ok, library_ok, meta_enabled, sync_enabled, q_res, f_res) = tokio::join!(
+        async {
+            let start = Instant::now();
+            let ok = db::check_health(&state.pool).await;
+            let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (ok, ms)
+        },
         tokio::fs::try_exists(&state.config.inbox_path),
         tokio::fs::try_exists(&state.config.library_path),
         settings_repo::get_bool(&state.pool, "hardcover.metadataEnabled", true),
@@ -234,7 +238,6 @@ pub async fn status(
         build_status_map(&state.pool),
         build_failed_response(&state.pool),
     );
-    let db_latency = db_start.elapsed().as_millis() as u64;
     let inbox_exists = inbox_ok.unwrap_or(false);
     let library_exists = library_ok.unwrap_or(false);
 
@@ -289,13 +292,37 @@ pub async fn status(
             status: overall_status,
             checks,
         }),
-        queues: q_res.ok(),
-        failed_jobs: f_res.ok(),
+        queues: match q_res {
+            Ok(q) => Some(q),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to load queue status in settings/status");
+                None
+            }
+        },
+        failed_jobs: match f_res {
+            Ok(f) => Some(f),
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to load failed jobs in settings/status");
+                None
+            }
+        },
         settings: Some(AdminSettingsSnapshotDto {
             library_path: state.config.library_path.clone(),
             inbox_path: state.config.inbox_path.clone(),
-            hardcover_metadata_enabled: meta_enabled.unwrap_or(true),
-            hardcover_sync_enabled: sync_enabled.unwrap_or(false),
+            hardcover_metadata_enabled: match meta_enabled {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to read hardcover.metadataEnabled");
+                    true
+                }
+            },
+            hardcover_sync_enabled: match sync_enabled {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(error = %err, "Failed to read hardcover.syncEnabled");
+                    false
+                }
+            },
         }),
         credentials,
     }))

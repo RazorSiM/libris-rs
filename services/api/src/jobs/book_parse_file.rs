@@ -8,8 +8,27 @@ use uuid::Uuid;
 use crate::domain::epub::{compute_partial_md5, parse_epub};
 use crate::domain::paths::{assert_path_within_root, publish_file_no_overwrite};
 use crate::error::{AppError, AppResult};
+use crate::jobs::maintenance::{
+    clear_pending_file_cleanups, clear_pending_file_cleanups_tx, record_pending_file_cleanups,
+};
 use crate::queue::{JobContext, QueueClient};
 use crate::realtime::{self, RealtimeEvent};
+
+struct BlockingTempFile(Option<PathBuf>);
+
+impl BlockingTempFile {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for BlockingTempFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 struct TempCleanup(Option<PathBuf>);
 
@@ -17,12 +36,25 @@ impl TempCleanup {
     fn disarm(&mut self) {
         self.0 = None;
     }
+
+    async fn cleanup(mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            })
+            .await;
+        }
+    }
 }
 
 impl Drop for TempCleanup {
     fn drop(&mut self) {
-        if let Some(path) = self.0.take() {
-            let _ = std::fs::remove_file(path);
+        if let Some(path) = self.0.take()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
         }
     }
 }
@@ -37,15 +69,41 @@ impl CoverRollbackGuard {
         self.paths.push(path);
     }
 
+    fn paths_snapshot(&self) -> Vec<PathBuf> {
+        self.paths.clone()
+    }
+
     fn take_for_commit(&mut self) -> Vec<PathBuf> {
         std::mem::take(&mut self.paths)
+    }
+
+    async fn cleanup(mut self, pool: &PgPool) {
+        let paths = std::mem::take(&mut self.paths);
+        if paths.is_empty() {
+            return;
+        }
+        let to_remove = paths.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            for path in to_remove {
+                let _ = std::fs::remove_file(path);
+            }
+        })
+        .await;
+        clear_pending_file_cleanups(pool, &paths).await;
     }
 }
 
 impl Drop for CoverRollbackGuard {
     fn drop(&mut self) {
-        for path in std::mem::take(&mut self.paths) {
-            let _ = std::fs::remove_file(path);
+        let paths = std::mem::take(&mut self.paths);
+        if !paths.is_empty()
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn_blocking(move || {
+                for path in paths {
+                    let _ = std::fs::remove_file(path);
+                }
+            });
         }
     }
 }
@@ -88,12 +146,14 @@ async fn reconcile_uncertain_commit_cover(pool: &PgPool, book_uuid: Uuid, publis
         .cloned()
         .collect();
     if !to_remove.is_empty() {
+        let cleared = to_remove.clone();
         let _ = tokio::task::spawn_blocking(move || {
             for p in to_remove {
                 let _ = std::fs::remove_file(p);
             }
         })
         .await;
+        clear_pending_file_cleanups(pool, &cleared).await;
     }
 }
 
@@ -140,9 +200,10 @@ impl BookParseFileJob {
                     std::fs::create_dir_all(&covers_dir)?;
                     let ext = parsed.cover_ext.as_deref().unwrap_or("jpg").to_owned();
                     let tmp_dest = covers_dir.join(format!(".{book_uuid}-{}.tmp", Uuid::new_v4()));
-                    let guard = TempCleanup(Some(tmp_dest.clone()));
+                    let mut blocking_guard = BlockingTempFile(Some(tmp_dest.clone()));
                     std::fs::write(&tmp_dest, cover_bytes)?;
-                    staged_cover = Some((covers_dir, tmp_dest, ext, guard));
+                    blocking_guard.disarm();
+                    staged_cover = Some((covers_dir, tmp_dest.clone(), ext, TempCleanup(Some(tmp_dest))));
                 }
 
                 Ok((
@@ -163,6 +224,9 @@ impl BookParseFileJob {
 
         if !ctx.verify_lease_tx(&mut tx).await? {
             tx.rollback().await?;
+            if let Some((_, _, _, tmp_guard)) = staged_cover {
+                tmp_guard.cleanup().await;
+            }
             tracing::warn!(book_id = %self.book_id, "Skipping book parse finalization: worker lease lost");
             return Ok(());
         }
@@ -173,6 +237,9 @@ impl BookParseFileJob {
             .await?;
         let Some(book_row) = book_row else {
             tx.rollback().await?;
+            if let Some((_, _, _, tmp_guard)) = staged_cover {
+                tmp_guard.cleanup().await;
+            }
             return Ok(());
         };
         let owner_id: i64 = book_row.try_get("created_by")?;
@@ -191,7 +258,9 @@ impl BookParseFileJob {
 
         let Some(file_id) = matched_file_id else {
             tx.rollback().await?;
-            drop(staged_cover);
+            if let Some((_, _, _, tmp_guard)) = staged_cover {
+                tmp_guard.cleanup().await;
+            }
             tracing::warn!(
                 book_id = %self.book_id,
                 source = %canonical_str,
@@ -201,17 +270,48 @@ impl BookParseFileJob {
         };
 
         let mut rollback_guard = CoverRollbackGuard::default();
-        let cover_path: Option<String> = if let Some((covers_dir, tmp_dest, ext, tmp_guard)) = staged_cover {
+        let cover_cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cover_path: Option<String> = if let Some((covers_dir, tmp_dest, ext, mut tmp_guard)) = staged_cover {
             let book_stem = book_uuid.to_string();
-            let dest = tokio::task::spawn_blocking(move || -> AppResult<PathBuf> {
-                let mut guard = tmp_guard;
+            let lease_rx = ctx.lease.as_ref().map(|l| l.lost.clone());
+            let cancel_flag = std::sync::Arc::clone(&cover_cancelled);
+            tmp_guard.disarm();
+            let maybe_dest = tokio::task::spawn_blocking(move || -> AppResult<Option<PathBuf>> {
+                let mut blocking_guard = BlockingTempFile(Some(tmp_dest.clone()));
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || lease_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                {
+                    return Ok(None);
+                }
                 let published = publish_file_no_overwrite(&tmp_dest, &covers_dir, &book_stem, &ext)?;
-                guard.disarm();
-                Ok(published)
+                blocking_guard.disarm();
+                if cancel_flag.load(std::sync::atomic::Ordering::Acquire)
+                    || lease_rx.as_ref().is_some_and(|rx| *rx.borrow())
+                {
+                    let _ = std::fs::remove_file(&published);
+                    return Ok(None);
+                }
+                Ok(Some(published))
             })
             .await
             .map_err(|e| AppError::msg(format!("BookParseFile cover publish panicked: {e}")))??;
+            let Some(dest) = maybe_dest else {
+                let _ = tx.rollback().await;
+                return Ok(());
+            };
             rollback_guard.push(dest.clone());
+            if let Err(err) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                record_pending_file_cleanups(&ctx.pool, Some(book_uuid), std::slice::from_ref(&dest), false),
+            )
+            .await
+            .map_err(|_| AppError::msg("Timed out recording pending cover cleanup"))
+            .and_then(|r| r)
+            {
+                let _ = tx.rollback().await;
+                rollback_guard.cleanup(&ctx.pool).await;
+                return Err(err);
+            }
             Some(dest.to_string_lossy().to_string())
         } else {
             None
@@ -230,7 +330,7 @@ impl BookParseFileJob {
 
         if file_res.rows_affected() != 1 {
             tx.rollback().await?;
-            drop(rollback_guard);
+            rollback_guard.cleanup(&ctx.pool).await;
             return Ok(());
         }
 
@@ -286,8 +386,8 @@ impl BookParseFileJob {
         .await;
 
         if let Err(err) = update_res {
-            let msg = err.to_string();
-            if msg.contains("23505") || msg.contains("books_series_series_index_uniq") {
+            let app_err = AppError::from(err);
+            if crate::error::is_unique_violation(&app_err, Some("books_series_series_index_uniq")) {
                 sqlx::query("ROLLBACK TO SAVEPOINT sp_book_parse_update")
                     .execute(&mut *tx)
                     .await?;
@@ -303,6 +403,7 @@ impl BookParseFileJob {
                         language = COALESCE($7, language),
                         description = COALESCE($8, description),
                         series = COALESCE($9, series),
+                        series_index = NULL,
                         genres = CASE WHEN cardinality($10::text[]) > 0 THEN $10::text[] ELSE genres END,
                         cover_path = COALESCE($11, cover_path),
                         updated_at = now()
@@ -323,7 +424,7 @@ impl BookParseFileJob {
                 .execute(&mut *tx)
                 .await?;
             } else {
-                return Err(err.into());
+                return Err(app_err);
             }
         }
         sqlx::query("RELEASE SAVEPOINT sp_book_parse_update")
@@ -347,22 +448,14 @@ impl BookParseFileJob {
             )
             .await
             {
-                tx.rollback().await?;
-                drop(rollback_guard);
-                realtime::publish(
-                    &ctx.pool,
-                    &RealtimeEvent::JobFailed {
-                        user_id: owner_id,
-                        book_id: book_uuid.to_string(),
-                        queue: "book-fetch-metadata".to_owned(),
-                        error: err.to_string(),
-                    },
-                )
-                .await;
+                let _ = tx.rollback().await;
+                rollback_guard.cleanup(&ctx.pool).await;
                 return Err(err);
             }
         }
 
+        let snapshot_paths = rollback_guard.paths_snapshot();
+        clear_pending_file_cleanups_tx(&mut tx, &snapshot_paths).await?;
         let published_paths = rollback_guard.take_for_commit();
         if let Err(commit_err) = tx.commit().await {
             reconcile_uncertain_commit_cover(&ctx.pool, book_uuid, &published_paths).await;

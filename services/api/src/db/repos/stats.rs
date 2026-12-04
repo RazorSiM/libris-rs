@@ -40,7 +40,7 @@ pub async fn fetch_dashboard(pool: &PgPool, user_id: i64, is_admin: bool) -> App
     let agg_row = sqlx::query(
         "SELECT
             count(*) FILTER (WHERE status = 'organized') AS total_books,
-            count(DISTINCT author) FILTER (WHERE status = 'organized' AND author IS NOT NULL) AS total_authors,
+            count(DISTINCT author) FILTER (WHERE status = 'organized' AND author IS NOT NULL AND author <> '') AS total_authors,
             count(*) FILTER (WHERE status IN ('inbox', 'review') AND ($1 OR created_by = $2)) AS inbox_count,
             count(*) FILTER (WHERE status = 'inbox' AND ($1 OR created_by = $2)) AS processing_count
          FROM books",
@@ -124,9 +124,17 @@ pub async fn fetch_dashboard(pool: &PgPool, user_id: i64, is_admin: bool) -> App
                ra.manual_status = 'reading'
                OR (
                    ra.manual_status IS NULL
-                   AND COALESCE(ap.max_pct, 0) > 0
-                   AND COALESCE(ap.max_pct, 0) < 0.95
-                   AND (ap.last_prog_at IS NULL OR ap.last_prog_at >= now() - interval '30 days')
+                   AND (
+                       (
+                           COALESCE(ap.max_pct, 0) > 0
+                           AND COALESCE(ap.max_pct, 0) < 0.95
+                           AND (ap.last_prog_at IS NULL OR ap.last_prog_at >= now() - interval '30 days')
+                       )
+                       OR (
+                           COALESCE(ap.max_pct, 0) = 0
+                           AND ra.external_status = 'reading'
+                       )
+                   )
                )
            )
          ORDER BY COALESCE(ap.last_prog_at, ra.updated_at, b.updated_at) DESC
@@ -173,20 +181,17 @@ pub async fn fetch_dashboard(pool: &PgPool, user_id: i64, is_admin: bool) -> App
 
         let mut f_map: HashMap<String, i64> = HashMap::new();
         for r in f_rows {
-            if let (Ok(q), Ok(c)) = (r.try_get::<String, _>("queue"), r.try_get::<i64, _>("cnt")) {
-                f_map.insert(q, c);
-            }
+            let q: String = r.try_get("queue")?;
+            let c: i64 = r.try_get("cnt")?;
+            f_map.insert(q, c);
         }
         let mut q_map: HashMap<String, (i64, i64, i64)> = HashMap::new();
         for r in q_rows {
-            if let (Ok(q), Ok(w), Ok(a), Ok(d)) = (
-                r.try_get::<String, _>("queue"),
-                r.try_get::<i64, _>("waiting"),
-                r.try_get::<i64, _>("active"),
-                r.try_get::<i64, _>("delayed"),
-            ) {
-                q_map.insert(q, (w, a, d));
-            }
+            let q: String = r.try_get("queue")?;
+            let w: i64 = r.try_get("waiting")?;
+            let a: i64 = r.try_get("active")?;
+            let d: i64 = r.try_get("delayed")?;
+            q_map.insert(q, (w, a, d));
         }
         for &q in PIPELINE_QUEUES {
             let (waiting, active, delayed) = q_map.get(q).copied().unwrap_or((0, 0, 0));
@@ -226,6 +231,11 @@ const BOOK_STATE_CTE: &str = "
         WHERE user_id = $1 AND book_id IS NOT NULL
         GROUP BY book_id
     ),
+    touched_books AS (
+        SELECT book_id FROM reading_aggregate WHERE user_id = $1
+        UNION
+        SELECT book_id FROM user_prog
+    ),
     book_state AS (
         SELECT b.id,
                b.genres,
@@ -235,18 +245,22 @@ const BOOK_STATE_CTE: &str = "
                    ra.manual_status::text,
                    CASE
                        WHEN COALESCE(up.max_pct, 0) >= 0.95 THEN 'finished'
-                       WHEN up.last_prog_at IS NOT NULL AND up.last_prog_at < now() - interval '30 days' THEN 'paused'
+                       WHEN COALESCE(up.max_pct, 0) > 0
+                            AND up.last_prog_at IS NOT NULL
+                            AND up.last_prog_at < now() - interval '30 days' THEN 'paused'
                        WHEN COALESCE(up.max_pct, 0) > 0 THEN 'reading'
                        WHEN ra.external_status IS NOT NULL THEN ra.external_status::text
                        ELSE 'unread'
                    END
                ) AS effective_status,
-               COALESCE(ra.manual_started_at, uh.first_activity) AS started_at,
+               COALESCE(ra.manual_started_at, ra.started_at, uh.first_activity) AS started_at,
                COALESCE(
                    ra.manual_finished_at,
+                   ra.finished_at,
                    CASE WHEN COALESCE(up.max_pct, 0) >= 0.95 THEN COALESCE(up.last_prog_at, uh.last_activity) END
                ) AS finished_at
-        FROM books b
+        FROM touched_books tb
+        JOIN books b ON b.id = tb.book_id
         LEFT JOIN reading_aggregate ra ON ra.book_id = b.id AND ra.user_id = $1
         LEFT JOIN user_prog up ON up.book_id = b.id
         LEFT JOIN user_hist uh ON uh.book_id = b.id
@@ -255,9 +269,9 @@ const BOOK_STATE_CTE: &str = "
 ";
 
 fn compute_streaks(days: &[chrono::NaiveDate], today: chrono::NaiveDate) -> (i64, i64) {
-    if days.is_empty() {
+    let Some(&last) = days.last() else {
         return (0, 0);
-    }
+    };
     let mut longest = 1i64;
     let mut run = 1i64;
     for i in 1..days.len() {
@@ -272,8 +286,7 @@ fn compute_streaks(days: &[chrono::NaiveDate], today: chrono::NaiveDate) -> (i64
     }
 
     let mut current = 0i64;
-    let last = *days.last().unwrap();
-    if (today - last).num_days() <= 1 {
+    if (0..=1).contains(&(today - last).num_days()) {
         current = 1;
         for i in (1..days.len()).rev() {
             if (days[i] - days[i - 1]).num_days() == 1 {
@@ -373,13 +386,13 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
     let heatmap_sql = "
         WITH pre AS (
             SELECT DISTINCT ON (document, device)
-                   document, device, percentage, created_at, false AS in_period
+                   book_id, document, device, percentage, created_at, false AS in_period
             FROM reading_progress_history
             WHERE user_id = $1 AND created_at < ($2::date AT TIME ZONE 'UTC')
             ORDER BY document, device, created_at DESC
         ),
         win AS (
-            SELECT document, device, percentage, created_at, true AS in_period
+            SELECT book_id, document, device, percentage, created_at, true AS in_period
             FROM reading_progress_history
             WHERE user_id = $1
               AND created_at >= ($2::date AT TIME ZONE 'UTC')
@@ -393,6 +406,7 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
         deltas AS (
             SELECT created_at,
                    in_period,
+                   book_id,
                    document,
                    GREATEST(0::double precision, percentage::float8 - COALESCE(
                        LAG(percentage::float8) OVER (PARTITION BY document, device ORDER BY created_at),
@@ -401,33 +415,38 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
             FROM combined
         )
         SELECT to_char(d.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
-               ROUND(SUM(d.delta_pct * COALESCE(b.page_count, 250)))::bigint AS pages
+               ROUND(SUM(d.delta_pct * COALESCE(bk_direct.page_count, b.page_count, 250)))::bigint AS pages
         FROM deltas d
+        LEFT JOIN books bk_direct ON bk_direct.id = d.book_id
         LEFT JOIN LATERAL (
             SELECT bk.page_count
             FROM book_files bf
             JOIN books bk ON bk.id = bf.book_id
-            WHERE bf.content_hash = d.document OR bf.original_content_hash = d.document OR bf.checksum = d.document
+            WHERE d.book_id IS NULL
+              AND (bf.content_hash = d.document OR bf.original_content_hash = d.document OR bf.checksum = d.document)
             LIMIT 1
         ) b ON true
         WHERE d.in_period AND d.delta_pct > 0
         GROUP BY day
-        HAVING ROUND(SUM(d.delta_pct * COALESCE(b.page_count, 250))) > 0
+        HAVING ROUND(SUM(d.delta_pct * COALESCE(bk_direct.page_count, b.page_count, 250))) > 0
         ORDER BY day ASC
     ";
 
     let velocity_sql = "
-        WITH pre AS (
-            SELECT DISTINCT ON (document, device)
-                   document, device, percentage, created_at, false AS in_period
-            FROM reading_progress_history
-            WHERE user_id = $1 AND created_at < now() - interval '90 days'
-            ORDER BY document, device, created_at DESC
+        WITH cutoff AS (
+            SELECT ((date_trunc('day', now() AT TIME ZONE 'UTC') - interval '95 days') AT TIME ZONE 'UTC') AS ts
+        ),
+        pre AS (
+            SELECT DISTINCT ON (h.document, h.device)
+                   h.book_id, h.document, h.device, h.percentage, h.created_at, false AS in_period
+            FROM reading_progress_history h, cutoff c
+            WHERE h.user_id = $1 AND h.created_at < c.ts
+            ORDER BY h.document, h.device, h.created_at DESC
         ),
         win AS (
-            SELECT document, device, percentage, created_at, true AS in_period
-            FROM reading_progress_history
-            WHERE user_id = $1 AND created_at >= now() - interval '90 days'
+            SELECT h.book_id, h.document, h.device, h.percentage, h.created_at, true AS in_period
+            FROM reading_progress_history h, cutoff c
+            WHERE h.user_id = $1 AND h.created_at >= c.ts
         ),
         combined AS (
             SELECT * FROM pre
@@ -437,6 +456,7 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
         deltas AS (
             SELECT created_at,
                    in_period,
+                   book_id,
                    document,
                    GREATEST(0::double precision, percentage::float8 - COALESCE(
                        LAG(percentage::float8) OVER (PARTITION BY document, device ORDER BY created_at),
@@ -445,13 +465,15 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
             FROM combined
         )
         SELECT to_char(d.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day,
-               ROUND(SUM(d.delta_pct * COALESCE(b.page_count, 250)))::bigint AS pages
+               ROUND(SUM(d.delta_pct * COALESCE(bk_direct.page_count, b.page_count, 250)))::bigint AS pages
         FROM deltas d
+        LEFT JOIN books bk_direct ON bk_direct.id = d.book_id
         LEFT JOIN LATERAL (
             SELECT bk.page_count
             FROM book_files bf
             JOIN books bk ON bk.id = bf.book_id
-            WHERE bf.content_hash = d.document OR bf.original_content_hash = d.document OR bf.checksum = d.document
+            WHERE d.book_id IS NULL
+              AND (bf.content_hash = d.document OR bf.original_content_hash = d.document OR bf.checksum = d.document)
             LIMIT 1
         ) b ON true
         WHERE d.in_period
@@ -459,17 +481,8 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
         ORDER BY day ASC
     ";
 
-    let (
-        fr,
-        genre_rows,
-        monthly_rows,
-        bucket_rows,
-        streak_days_raw,
-        heatmap_rows,
-        velocity_rows,
-        author_rows,
-        growth_rows,
-    ) = tokio::try_join!(
+    // Run in bounded batches of 3 to avoid pool starvation under concurrent requests.
+    let (fr, genre_rows, monthly_rows) = tokio::try_join!(
         sqlx::query(&finished_sql)
             .bind(user_id)
             .bind(current_year)
@@ -479,6 +492,8 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
             .bind(user_id)
             .bind(current_year)
             .fetch_all(pool),
+    )?;
+    let (bucket_rows, streak_days_raw, heatmap_rows) = tokio::try_join!(
         sqlx::query(&buckets_sql).bind(user_id).fetch_all(pool),
         sqlx::query_scalar::<_, String>(
             "SELECT DISTINCT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS day
@@ -493,6 +508,8 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
             .bind(&year_start)
             .bind(&year_end)
             .fetch_all(pool),
+    )?;
+    let (velocity_rows, author_rows, growth_rows) = tokio::try_join!(
         sqlx::query(velocity_sql).bind(user_id).fetch_all(pool),
         sqlx::query(
             "SELECT COALESCE(NULLIF(trim(author), ''), 'Unknown') AS author, count(*) AS cnt
@@ -522,9 +539,9 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
 
     let mut monthly_map: HashMap<String, i64> = HashMap::new();
     for r in monthly_rows {
-        if let (Ok(m), Ok(c)) = (r.try_get::<String, _>("month"), r.try_get::<i64, _>("cnt")) {
-            monthly_map.insert(m, c);
-        }
+        let m: String = r.try_get("month")?;
+        let c: i64 = r.try_get("cnt")?;
+        monthly_map.insert(m, c);
     }
     let finished_per_month = (1..=12)
         .map(|m| {
@@ -536,9 +553,9 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
 
     let mut vel_map: BTreeMap<chrono::NaiveDate, i64> = BTreeMap::new();
     for r in velocity_rows {
-        if let (Ok(day_s), Ok(pages)) = (r.try_get::<String, _>("day"), r.try_get::<i64, _>("pages"))
-            && let Ok(d) = chrono::NaiveDate::parse_from_str(&day_s, "%Y-%m-%d")
-        {
+        let day_s: String = r.try_get("day")?;
+        let pages: i64 = r.try_get("pages")?;
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(&day_s, "%Y-%m-%d") {
             vel_map.insert(d, pages);
         }
     }
@@ -563,40 +580,45 @@ pub async fn fetch_stats(pool: &PgPool, user_id: i64, year: i32) -> AppResult<Ra
 
     let mut bucket_map: HashMap<String, i64> = HashMap::new();
     for r in bucket_rows {
-        if let (Ok(b), Ok(c)) = (r.try_get::<String, _>("bucket"), r.try_get::<i64, _>("cnt")) {
-            bucket_map.insert(b, c);
-        }
+        let b: String = r.try_get("bucket")?;
+        let c: i64 = r.try_get("cnt")?;
+        bucket_map.insert(b, c);
     }
     let days_buckets = ["0-7", "8-14", "15-30", "31-60", "61-90", "91+"]
         .into_iter()
         .map(|b| (b.to_owned(), bucket_map.get(b).copied().unwrap_or(0)))
         .collect();
 
+    let mut genres = Vec::with_capacity(genre_rows.len());
+    for r in genre_rows {
+        genres.push((r.try_get("genre")?, r.try_get("cnt")?));
+    }
+    let mut heatmap_days = Vec::with_capacity(heatmap_rows.len());
+    for r in heatmap_rows {
+        heatmap_days.push((r.try_get("day")?, r.try_get("pages")?));
+    }
+    let mut top_authors = Vec::with_capacity(author_rows.len());
+    for r in author_rows {
+        top_authors.push((r.try_get("author")?, r.try_get("cnt")?));
+    }
+    let mut library_growth = Vec::with_capacity(growth_rows.len());
+    for r in growth_rows {
+        library_growth.push((r.try_get("month")?, r.try_get("cumulative")?));
+    }
+
     Ok(RawStatsData {
         all_time: fr.try_get("all_time")?,
         this_year: fr.try_get("this_year")?,
         this_month: fr.try_get("this_month")?,
         avg_days: fr.try_get("avg_days")?,
-        genres: genre_rows
-            .into_iter()
-            .filter_map(|r| Some((r.try_get("genre").ok()?, r.try_get("cnt").ok()?)))
-            .collect(),
+        genres,
         current_streak,
         longest_streak,
-        heatmap_days: heatmap_rows
-            .into_iter()
-            .filter_map(|r| Some((r.try_get("day").ok()?, r.try_get("pages").ok()?)))
-            .collect(),
+        heatmap_days,
         finished_per_month,
         reading_velocity,
-        top_authors: author_rows
-            .into_iter()
-            .filter_map(|r| Some((r.try_get("author").ok()?, r.try_get("cnt").ok()?)))
-            .collect(),
+        top_authors,
         days_buckets,
-        library_growth: growth_rows
-            .into_iter()
-            .filter_map(|r| Some((r.try_get("month").ok()?, r.try_get("cumulative").ok()?)))
-            .collect(),
+        library_growth,
     })
 }

@@ -63,8 +63,8 @@ async fn admin_can_manage_jobs_retry_failed_and_pause_resume(pool: PgPool) {
 
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -123,8 +123,8 @@ async fn queue_dedup_backoff_and_failed_jobs(pool: PgPool) {
     let app = TestApp::new(pool);
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -277,8 +277,8 @@ async fn stale_worker_cannot_ack_or_clobber_reclaimed_job(pool: PgPool) {
     let app = TestApp::new(pool);
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -441,6 +441,42 @@ async fn existing_v1_database_upgrades_cleanly(pool: PgPool) {
     .expect("check upload_registry.published_at after upgrade");
     assert!(has_pub_at, "forward migration must add upload_registry.published_at");
 
+    let has_missing_since: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.columns
+            WHERE table_schema = 'public' AND table_name = 'book_files' AND column_name = 'missing_since'
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check book_files.missing_since after upgrade");
+    assert!(has_missing_since, "forward migration must add book_files.missing_since");
+
+    let has_inbox_files: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = 'inbox_files'
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check inbox_files after upgrade");
+    assert!(has_inbox_files, "forward migration must add inbox_files table");
+
+    let has_pending_cleanups: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT 1 FROM information_schema.tables
+            WHERE table_schema = 'public' AND table_name = 'pending_file_cleanups'
+        )",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("check pending_file_cleanups after upgrade");
+    assert!(
+        has_pending_cleanups,
+        "forward migration must add pending_file_cleanups table"
+    );
+
     let lease = Uuid::new_v4();
     let inserted_lease: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO jobs (queue, job_type, payload, lease_token)
@@ -461,8 +497,8 @@ async fn worker_cancels_running_job_when_heartbeat_detects_lease_loss(pool: PgPo
     let app = TestApp::new(pool);
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -569,8 +605,8 @@ async fn stale_lease_organizer_does_not_write_library_files(pool: PgPool) {
 
     let worker = Worker::new(JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     });
@@ -592,8 +628,8 @@ async fn stale_lease_organizer_does_not_write_library_files(pool: PgPool) {
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let stale_ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: Some(JobLease {
             job_id,
@@ -634,13 +670,16 @@ async fn watcher_reconciliation_does_not_resubmit_skipped_files(pool: PgPool) {
 
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
     BookDetectedJob {
         file_path: orig_path.to_string_lossy().to_string(),
+        fingerprint: None,
+        owner_user_id: None,
+        upload_reg_id: None,
     }
     .handle(&ctx)
     .await
@@ -782,8 +821,8 @@ async fn watcher_retries_replacement_epub_when_dedup_key_held_by_in_flight_job(p
 
     let worker = Worker::new(JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     });
@@ -935,8 +974,8 @@ async fn stale_lease_parse_job_does_not_overwrite_current_cover(pool: PgPool) {
 
     let worker = Worker::new(JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     });
@@ -958,8 +997,8 @@ async fn stale_lease_parse_job_does_not_overwrite_current_cover(pool: PgPool) {
     let (_tx, rx) = tokio::sync::watch::channel(false);
     let stale_ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: Some(JobLease {
             job_id,
@@ -1096,8 +1135,8 @@ async fn cleanup_orphaned_files_and_stale_inbox_preserve_concurrently_organized_
 
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -1111,13 +1150,13 @@ async fn cleanup_orphaned_files_and_stale_inbox_preserve_concurrently_organized_
         .fetch_one(&app.pool)
         .await
         .unwrap();
-    let dead_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM book_files WHERE id = $1)")
+    let dead_missing: bool = sqlx::query_scalar("SELECT missing_since IS NOT NULL FROM book_files WHERE id = $1")
         .bind(dead_file_id)
         .fetch_one(&app.pool)
         .await
         .unwrap();
     assert!(live_exists, "concurrently updated book_file must NOT be deleted");
-    assert!(!dead_exists, "truly orphaned book_file must be deleted");
+    assert!(dead_missing, "missing book_file must be preserved and marked missing_since");
 
     // 2. Stale inbox cleanup race: two 31-day-old inbox books, one promoted to organized while locked.
     let stale_book = Uuid::new_v4();
@@ -1156,8 +1195,8 @@ async fn cleanup_orphaned_files_and_stale_inbox_preserve_concurrently_organized_
 
     let ctx2 = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -1213,8 +1252,8 @@ async fn parse_job_aborts_without_publishing_when_organizer_moved_epub(pool: PgP
 
     let ctx = JobContext {
         pool: app.pool.clone(),
-        config: app.state.config.clone(),
-        keys: app.state.keys.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
         queue: app.state.queue.clone(),
         lease: None,
     };
@@ -1290,4 +1329,1059 @@ async fn scheduler_restores_daily_catch_up_after_post_startup_outage(pool: PgPoo
             .await
             .unwrap();
     assert_eq!(runs, 1);
+}
+
+#[sqlx::test]
+async fn worker_backs_off_on_transient_statement_timeout_and_recovers(pool: PgPool) {
+    let app = TestApp::new(pool);
+
+    // Enqueue a lightweight job.
+    app.state
+        .queue
+        .enqueue("default", "progress_history_cleanup", json!({}), None, 3)
+        .await
+        .expect("enqueue");
+
+    // Build a worker pool with a short statement_timeout so locking `jobs` triggers SQLSTATE 57014.
+    let worker_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("SET statement_timeout = '50ms'").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*app.pool.connect_options()).clone())
+        .await
+        .expect("create worker pool");
+
+    let mut lock_tx = app.pool.begin().await.expect("begin lock tx");
+    sqlx::query("LOCK TABLE jobs IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *lock_tx)
+        .await
+        .expect("lock jobs table");
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let worker = Worker::new(JobContext {
+        pool: worker_pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    })
+    .with_error_backoff(Duration::from_millis(25), Duration::from_millis(100));
+
+    let worker_task = tokio::spawn(async move { worker.run(vec!["default".to_owned()], shutdown_rx).await });
+
+    // Let the worker hit at least a couple of transient statement_timeout errors without exiting.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(
+        !worker_task.is_finished(),
+        "worker must back off on transient statement_timeout instead of exiting"
+    );
+
+    // Release the table lock; worker should recover, complete the job, and then shut down cleanly.
+    lock_tx.rollback().await.expect("release lock");
+
+    let mut completed = false;
+    for _ in 0..40 {
+        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs")
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+        if remaining == 0 {
+            completed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(completed, "worker must recover and complete the job after lock release");
+
+    let _ = shutdown_tx.send(true);
+    let res = tokio::time::timeout(Duration::from_secs(5), worker_task)
+        .await
+        .expect("worker stops promptly")
+        .expect("worker join");
+    assert!(res.is_ok(), "worker must exit cleanly: {res:?}");
+}
+
+#[sqlx::test]
+async fn listeners_do_not_starve_small_two_connection_pool(pool: PgPool) {
+    use app::cache::RouteCache;
+    use app::realtime::sse::{self, SseHub};
+
+    let small_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .acquire_timeout(Duration::from_secs(1))
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .expect("create 2-connection pool");
+
+    let cache = RouteCache::new(small_pool.clone());
+    let cache_task = cache.spawn_listener();
+
+    let sse_hub = SseHub::new();
+    let sse_task = sse::spawn_pg_listener(small_pool.clone(), sse_hub);
+
+    let mut worker_listener = app::db::connect_listener(&small_pool)
+        .await
+        .expect("connect worker listener");
+    worker_listener
+        .listen("libris_jobs")
+        .await
+        .expect("listen libris_jobs");
+
+    // Verify all 2 query-pool slots remain available for normal queries while 3 listeners are active.
+    let (c1, c2) = tokio::join!(small_pool.acquire(), small_pool.acquire());
+    let _c1 = c1.expect("first query connection must not be starved by listeners");
+    let _c2 = c2.expect("second query connection must not be starved by listeners");
+    drop(_c1);
+    drop(_c2);
+
+    // Verify NOTIFY delivery still works on the dedicated listener connection.
+    sqlx::query("SELECT pg_notify('libris_jobs', 'default')")
+        .execute(&small_pool)
+        .await
+        .expect("pg_notify");
+    let notif = tokio::time::timeout(Duration::from_secs(2), worker_listener.recv())
+        .await
+        .expect("receive notify in time")
+        .expect("listener recv");
+    assert_eq!(notif.payload(), "default");
+
+    cache_task.abort();
+    sse_task.abort();
+    let _ = cache_task.await;
+    let _ = sse_task.await;
+}
+
+#[sqlx::test]
+async fn reaper_archives_exhausted_jobs_and_claim_next_skips_exhausted(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    let worker = Worker::new(ctx);
+
+    let job_id = app
+        .state
+        .queue
+        .enqueue(
+            "default",
+            "progress_history_cleanup",
+            json!({ "user_id": 1, "book_id": "crash-test" }),
+            None,
+            3,
+        )
+        .await
+        .expect("enqueue")
+        .expect("job_id");
+
+    // Simulate 3 worker crashes (claim -> stale lease -> reclaim).
+    for attempt in 1..=3 {
+        let claimed = worker
+            .claim_next(&["default".to_owned()])
+            .await
+            .expect("claim")
+            .expect("job must be claimed");
+        assert_eq!(claimed.id, job_id);
+        assert_eq!(claimed.attempts, attempt);
+
+        sqlx::query("UPDATE jobs SET reserved_at = now() - interval '10 minutes' WHERE id = $1")
+            .bind(job_id)
+            .execute(&app.pool)
+            .await
+            .expect("age reservation");
+
+        let reclaimed = app
+            .state
+            .queue
+            .reclaim_stale_reservations(Duration::from_secs(300))
+            .await
+            .expect("reclaim");
+        assert_eq!(reclaimed, 1);
+
+        if attempt < 3 {
+            let still_in_jobs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id = $1)")
+                .bind(job_id)
+                .fetch_one(&app.pool)
+                .await
+                .unwrap();
+            assert!(still_in_jobs, "job under max_attempts must remain in jobs");
+        }
+    }
+
+    // After 3rd crash, job must be archived to failed_jobs and removed from jobs.
+    let still_in_jobs: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM jobs WHERE id = $1)")
+        .bind(job_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(!still_in_jobs, "exhausted job must be removed from jobs");
+
+    let failed_count: i64 = sqlx::query_scalar("SELECT count(*) FROM failed_jobs WHERE queue = 'default'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(failed_count, 1, "exhausted job must be archived in failed_jobs");
+
+    // Defense in depth: claim_next must never claim an unreserved row with attempts >= max_attempts.
+    sqlx::query(
+        "INSERT INTO jobs (queue, job_type, payload, attempts, max_attempts)
+         VALUES ('default', 'progress_history_cleanup', '{}'::jsonb, 3, 3)",
+    )
+    .execute(&app.pool)
+    .await
+    .expect("insert exhausted unreserved job");
+    assert!(
+        worker
+            .claim_next(&["default".to_owned()])
+            .await
+            .expect("claim_next")
+            .is_none(),
+        "claim_next must skip rows with attempts >= max_attempts"
+    );
+}
+
+#[sqlx::test]
+async fn orphan_cleanup_preserves_records_during_subdirectory_outage_and_restores_on_recovery(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+
+    // Seed another entry in library_dir so library_dir remains non-empty during subdirectory outage.
+    std::fs::write(app.library_dir.join("other-visible.epub"), b"visible").unwrap();
+
+    let sub_dir = app.library_dir.join("Author Subdir");
+    let sub_dir_offline = app.temp_root.join("Author Subdir Offline");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let book_file = sub_dir.join("book.epub");
+    std::fs::write(&book_file, b"organized-epub").unwrap();
+
+    let book_id = Uuid::new_v4();
+    sqlx::query("INSERT INTO books (id, status, title, created_by) VALUES ($1, 'organized', 'Outage Book', $2)")
+        .bind(book_id)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    let file_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO book_files (book_id, format, original_name, storage_path, file_size)
+         VALUES ($1, 'epub', 'book.epub', $2, 14)
+         RETURNING id",
+    )
+    .bind(book_id)
+    .bind(book_file.to_string_lossy().to_string())
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+
+    // Simulate temporary subdirectory unavailability while library_dir still has other entries.
+    std::fs::rename(&sub_dir, &sub_dir_offline).unwrap();
+    CleanupOrphanedFilesJob.handle(&ctx).await.expect("cleanup during outage");
+
+    let missing_since_during: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT missing_since FROM book_files WHERE id = $1")
+            .bind(file_id)
+            .fetch_one(&app.pool)
+            .await
+            .expect("book_files row must be preserved during outage");
+    assert!(missing_since_during.is_some(), "missing_since must be recorded");
+
+    // Restore subdirectory and re-run cleanup: missing_since must clear and download must work.
+    std::fs::rename(&sub_dir_offline, &sub_dir).unwrap();
+    CleanupOrphanedFilesJob.handle(&ctx).await.expect("cleanup after recovery");
+
+    let missing_since_after: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("SELECT missing_since FROM book_files WHERE id = $1")
+            .bind(file_id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(missing_since_after.is_none(), "missing_since must clear when storage returns");
+
+    let dl = app
+        .get(format!("/api/library/{book_id}/download/{file_id}"))
+        .acting_as(&admin)
+        .send()
+        .await;
+    dl.assert_ok();
+}
+
+#[sqlx::test]
+async fn failed_detection_is_tracked_durably_surfaced_in_inbox_and_recovered_when_cleared(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let reader = app.create_reader().await;
+
+    let epub_path = app.inbox_dir.join("flaky-detect.epub");
+    std::fs::write(&epub_path, minimal_test_epub("Flaky Detect", "Author")).expect("write epub");
+    let canonical = std::fs::canonicalize(&epub_path).unwrap();
+    let canonical_str = canonical.to_string_lossy().to_string();
+
+    // Record uploader ownership via finalize_published_upload as upload handler does.
+    let checksum = app::domain::epub::compute_sha256(&canonical).unwrap();
+    let reg_id = app::db::repos::books::claim_upload_registration(
+        &app.pool,
+        &app.inbox_dir,
+        &checksum,
+        reader.id,
+        "flaky-detect.epub",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let fp = app::db::repos::books::fingerprint_from_metadata(&std::fs::metadata(&canonical).unwrap());
+    app::db::repos::books::finalize_published_upload(
+        &app.pool,
+        reg_id,
+        &checksum,
+        reader.id,
+        "flaky-detect.epub",
+        &canonical_str,
+        Some(fp),
+    )
+    .await
+    .unwrap();
+
+    // Simulate exhausted retries via Worker::fail_job.
+
+    let ctx = JobContext {
+        pool: app.pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    };
+    let worker = Worker::new(ctx);
+    let claimed = worker
+        .claim_next(&["book-detected".to_owned()])
+        .await
+        .unwrap()
+        .expect("claimed detection job");
+    let lease = claimed.lease_token.unwrap();
+    assert!(
+        Worker::fail_job(&app.pool, &claimed, lease, "simulated transient storage outage")
+            .await
+            .unwrap()
+    );
+
+    // Durable inbox_files row must record status = 'failed' and owner.
+    let (status, failed_job_id, owner_uid): (String, Option<i64>, Option<i64>) =
+        sqlx::query_as("SELECT status, failed_job_id, owner_user_id FROM inbox_files WHERE file_path = $1")
+            .bind(&canonical_str)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(status, "failed");
+    assert!(failed_job_id.is_some());
+    assert_eq!(owner_uid, Some(reader.id));
+
+    // GET /api/inbox surfaces failedFiles to uploader & admin without leaking full path.
+    let inbox_resp = app.get("/api/inbox").acting_as(&reader).send().await;
+    inbox_resp.assert_ok();
+    let body = inbox_resp.json();
+    let failed_files = body["failedFiles"].as_array().expect("failedFiles array");
+    assert_eq!(failed_files.len(), 1);
+    assert_eq!(failed_files[0]["filename"], "flaky-detect.epub");
+    assert_eq!(failed_files[0]["error"], "simulated transient storage outage");
+
+    // Reconciler does not re-queue while failed_job_id is still tracked.
+    let mut reconciler = InboxReconciler::default();
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+    let queued_while_failed: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued_while_failed, 0);
+
+    // If an admin forgets/clears the failed job while the EPUB remains on disk,
+    // reconciliation detects failed_job_id IS NULL and re-queues detection.
+    app::db::repos::jobs::forget_failed(&app.pool, failed_job_id.unwrap())
+        .await
+        .unwrap();
+    let _ = admin;
+
+    let mut fresh_reconciler = InboxReconciler::default();
+    fresh_reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    fresh_reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+    let queued_after_forget: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(queued_after_forget, 1, "cleared failed job must be re-queued from disk");
+}
+
+#[sqlx::test]
+async fn hardcover_sync_reports_failures_reconciles_remote_read_id_and_reuses_client(pool: PgPool) {
+    use std::sync::atomic::AtomicUsize;
+
+    use app::domain::hardcover::HardcoverClient;
+    use app::jobs::HardcoverSyncJob;
+    use axum::{Json, Router, extract::State as AxumState, http::StatusCode, routing::post};
+
+    #[derive(Clone)]
+    struct MockHcState {
+        mode: Arc<AtomicUsize>,
+        insert_read_calls: Arc<AtomicUsize>,
+        update_read_calls: Arc<AtomicUsize>,
+    }
+
+    async fn mock_graphql(
+        AxumState(st): AxumState<MockHcState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let q = body["query"].as_str().unwrap_or("");
+        let mode = st.mode.load(Ordering::Acquire);
+
+        if q.contains("me { id username }") {
+            if mode == 1 {
+                return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({ "error": "down" })));
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "me": [{ "id": 1, "username": "tester" }] } })),
+            );
+        }
+
+        if q.contains("GetUserBooks") {
+            return (StatusCode::OK, Json(json!({ "data": { "me": [{ "user_books": [] }] } })));
+        }
+
+        if q.contains("UpsertUserBook(") {
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "insert_user_book": { "id": 777, "error": null } } })),
+            );
+        }
+
+        if q.contains("GetUserBookLatestRead") {
+            if mode == 3 {
+                return (
+                    StatusCode::OK,
+                    Json(json!({
+                        "data": {
+                            "user_book_reads": [{
+                                "id": 888,
+                                "edition_id": 420,
+                                "started_at": chrono::Utc::now().format("%Y-%m-%d").to_string(),
+                                "finished_at": null,
+                                "progress_pages": 100
+                            }]
+                        }
+                    })),
+                );
+            }
+            return (StatusCode::OK, Json(json!({ "data": { "user_book_reads": [] } })));
+        }
+
+        if q.contains("UpsertUserBookRead") {
+            st.insert_read_calls.fetch_add(1, Ordering::AcqRel);
+            if mode == 2 {
+                return (StatusCode::BAD_GATEWAY, Json(json!({ "error": "read failed" })));
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "insert_user_book_read": { "id": 555 } } })),
+            );
+        }
+
+        if q.contains("UpdateUserBookRead") {
+            st.update_read_calls.fetch_add(1, Ordering::AcqRel);
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "update_user_book_read": { "id": 888 } } })),
+            );
+        }
+
+        (StatusCode::OK, Json(json!({ "data": {} })))
+    }
+
+    let mock_state = MockHcState {
+        mode: Arc::new(AtomicUsize::new(1)),
+        insert_read_calls: Arc::new(AtomicUsize::new(0)),
+        update_read_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let router = Router::new().route("/graphql", post(mock_graphql)).with_state(mock_state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let app = TestApp::new(pool);
+    let user = app.create_reader().await;
+    let sealed = app.state.keys.encrypt_secret("hc-secret-token").unwrap();
+    sqlx::query(
+        "INSERT INTO service_credentials (service, user_id, username, password_hash)
+         VALUES ('hardcover', $1, 'tester', $2)",
+    )
+    .bind(user.id)
+    .bind(sealed)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let book_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO books (id, status, title, hardcover_book_id, hardcover_edition_id, page_count, created_by)
+         VALUES ($1, 'organized', 'HC Book', 42, 420, 300, $2)",
+    )
+    .bind(book_id)
+    .bind(user.id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reading_progress (book_id, user_id, document, device, progress, percentage, timestamp)
+         VALUES ($1, $2, 'doc', 'dev', '0.5', 0.5, 1)",
+    )
+    .bind(book_id)
+    .bind(user.id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let hc = HardcoverClient::with_endpoint(format!("http://{addr}/graphql"));
+
+    // Mode 1: verify_token returns 503 -> job must return Err (retryable), not Ok(()).
+    let err1 = HardcoverSyncJob { user_id: Some(user.id) }
+        .handle_with_client(&app.pool, &app.state.keys, &hc)
+        .await
+        .expect_err("retryable verify_token failure must fail job");
+    assert!(err1.to_string().contains("incomplete"));
+
+    // Mode 2: read mutation returns 502 -> job must return Err and must NOT mark last_status as synced.
+    mock_state.mode.store(2, Ordering::Release);
+    let err2 = HardcoverSyncJob { user_id: Some(user.id) }
+        .handle_with_client(&app.pool, &app.state.keys, &hc)
+        .await
+        .expect_err("failed read mutation must fail job");
+    assert!(err2.to_string().contains("incomplete"));
+    let logged_status_after_fail: Option<String> =
+        sqlx::query_scalar("SELECT last_status FROM hardcover_sync_log WHERE book_id = $1 AND user_id = $2")
+            .bind(book_id)
+            .bind(user.id)
+            .fetch_optional(&app.pool)
+            .await
+            .unwrap()
+            .flatten();
+    assert!(
+        logged_status_after_fail.is_none(),
+        "failed read sync must not record last_status as synced"
+    );
+
+    // Mode 3: local hardcover_read_id is NULL, but remote already has read id 888 ->
+    // sync must reconcile and call update_user_book_read instead of insert_user_book_read.
+    let inserts_before = mock_state.insert_read_calls.load(Ordering::Acquire);
+    mock_state.mode.store(3, Ordering::Release);
+    HardcoverSyncJob { user_id: Some(user.id) }
+        .handle_with_client(&app.pool, &app.state.keys, &hc)
+        .await
+        .expect("reconciled sync must succeed");
+    assert_eq!(mock_state.insert_read_calls.load(Ordering::Acquire), inserts_before);
+    assert_eq!(mock_state.update_read_calls.load(Ordering::Acquire), 1);
+
+    let stored_read_id: Option<i32> =
+        sqlx::query_scalar("SELECT hardcover_read_id FROM hardcover_sync_log WHERE book_id = $1 AND user_id = $2")
+            .bind(book_id)
+            .bind(user.id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored_read_id, Some(888));
+
+    server.abort();
+}
+
+#[sqlx::test]
+async fn worker_heartbeat_cancels_promptly_under_lock_and_release_active_lease_recovers(pool: PgPool) {
+    let app = TestApp::new(pool);
+
+    let job_id = app
+        .state
+        .queue
+        .enqueue("default", "progress_history_cleanup", json!({}), None, 3)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let worker = Worker::new(JobContext {
+        pool: app.pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    })
+    .with_heartbeat_interval(Duration::from_millis(20));
+
+    let claimed = worker.claim_next(&["default".to_owned()]).await.unwrap().unwrap();
+    let lease_token = claimed.lease_token.unwrap();
+    let lease_handle = worker.active_lease_handle();
+    lease_handle.set(job_id, lease_token);
+
+    // Lock the job row so any in-flight heartbeat DB update blocks.
+    let mut lock_tx = app.pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM jobs WHERE id = $1 FOR UPDATE")
+        .bind(job_id)
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    let res = worker
+        .run_with_lease(job_id, lease_token, |_ctx| async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            Ok(())
+        })
+        .await;
+    assert!(res.is_some());
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "run_with_lease must cancel/finish promptly even if heartbeat DB update was blocked"
+    );
+    lock_tx.rollback().await.unwrap();
+
+    // release_active_lease must release the reserved job back to pending.
+    lease_handle.release_active_lease().await;
+    let reserved_after: bool = sqlx::query_scalar("SELECT reserved_at IS NOT NULL FROM jobs WHERE id = $1")
+        .bind(job_id)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert!(!reserved_after, "release_active_lease must release job back to pending");
+}
+
+#[sqlx::test]
+async fn failed_detection_does_not_attribute_basename_or_reused_path_to_other_user(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let user_a = app.create_reader().await;
+    let user_b = app.create_reader().await;
+
+    // User A has an upload registration with basename "shared.epub" (no matching file at user B's path).
+    let reg_a_checksum = "a".repeat(64);
+    let _reg_a = app::db::repos::books::claim_upload_registration(
+        &app.pool,
+        &app.inbox_dir,
+        &reg_a_checksum,
+        user_a.id,
+        "shared.epub",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // A different file with the same basename appears via watcher (no verified owner) and fails.
+    let epub_path = app.inbox_dir.join("shared.epub");
+    std::fs::write(&epub_path, b"not-a-valid-epub").unwrap();
+    let canonical = std::fs::canonicalize(&epub_path).unwrap();
+    let canonical_str = canonical.to_string_lossy().to_string();
+
+    let mut reconciler = InboxReconciler::default();
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    let worker = Worker::new(JobContext {
+        pool: app.pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    });
+    let claimed = worker.claim_next(&["book-detected".to_owned()]).await.unwrap().unwrap();
+    let lease = claimed.lease_token.unwrap();
+    assert!(Worker::fail_job(&app.pool, &claimed, lease, "corrupt epub").await.unwrap());
+
+    // User A must NOT see the unowned failure; only admin sees it.
+    let user_a_inbox = app.get("/api/inbox").acting_as(&user_a).send().await;
+    user_a_inbox.assert_ok();
+    assert_eq!(user_a_inbox.json()["failedFiles"].as_array().unwrap().len(), 0);
+
+    let admin_inbox = app.get("/api/inbox").acting_as(&admin).send().await;
+    admin_inbox.assert_ok();
+    assert_eq!(admin_inbox.json()["failedFiles"].as_array().unwrap().len(), 1);
+
+    // Now reuse the same path for a new file generation uploaded by User B -> previous owner (if any) must not stick,
+    // and if a new unowned file replaces User B's failed file, User B must not see the new file's failure.
+    sqlx::query("DELETE FROM failed_jobs").execute(&app.pool).await.unwrap();
+    let epub_b = minimal_test_epub("User B Book", "Author B");
+    std::fs::write(&epub_path, &epub_b).unwrap();
+    let canonical_b = std::fs::canonicalize(&epub_path).unwrap();
+    let checksum_b = app::domain::epub::compute_sha256(&canonical_b).unwrap();
+    let fp_b = app::db::repos::books::fingerprint_from_metadata(&std::fs::metadata(&canonical_b).unwrap());
+    let reg_b = app::db::repos::books::claim_upload_registration(
+        &app.pool,
+        &app.inbox_dir,
+        &checksum_b,
+        user_b.id,
+        "shared.epub",
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    app::db::repos::books::finalize_published_upload(
+        &app.pool,
+        reg_b,
+        &checksum_b,
+        user_b.id,
+        "shared.epub",
+        &canonical_str,
+        Some(fp_b),
+    )
+    .await
+    .unwrap();
+
+    // Replace the file at the same path with a new unowned generation (different size) and flush via watcher.
+    std::fs::write(&epub_path, b"new-unowned-generation-with-different-size").unwrap();
+    reconciler.mark_event(canonical.clone(), tokio::time::Instant::now());
+    // Clear existing job so watcher can enqueue the new generation.
+    sqlx::query("DELETE FROM jobs WHERE queue = 'book-detected'")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    let claimed_gen2 = worker.claim_next(&["book-detected".to_owned()]).await.unwrap().unwrap();
+    let lease_gen2 = claimed_gen2.lease_token.unwrap();
+    assert!(
+        Worker::fail_job(&app.pool, &claimed_gen2, lease_gen2, "gen2 failed")
+            .await
+            .unwrap()
+    );
+
+    let user_b_inbox = app.get("/api/inbox").acting_as(&user_b).send().await;
+    user_b_inbox.assert_ok();
+    assert_eq!(
+        user_b_inbox.json()["failedFiles"].as_array().unwrap().len(),
+        0,
+        "reused path must not inherit previous owner"
+    );
+}
+
+#[sqlx::test]
+async fn watcher_flush_does_not_overwrite_completed_detection_state(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let epub_path = app.inbox_dir.join("invalid-watcher.epub");
+    std::fs::write(&epub_path, b"not-an-epub").unwrap();
+    let canonical = std::fs::canonicalize(&epub_path).unwrap();
+    let canonical_str = canonical.to_string_lossy().to_string();
+
+    let mut reconciler = InboxReconciler::default();
+    reconciler.reconcile(&app.inbox_dir, &app.state.queue).await;
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    // Detector runs and marks the file skipped.
+    let worker = Worker::new(JobContext {
+        pool: app.pool.clone(),
+        config: (*app.state.config).clone(),
+        keys: (*app.state.keys).clone(),
+        queue: app.state.queue.clone(),
+        lease: None,
+    });
+    assert!(worker.process_one(&["book-detected".to_owned()]).await.unwrap());
+
+    let status_after_detect: String =
+        sqlx::query_scalar("SELECT status FROM inbox_files WHERE file_path = $1")
+            .bind(&canonical_str)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_after_detect, "skipped");
+
+    // Simulate a late watcher event for the exact same file generation.
+    reconciler.mark_event(canonical.clone(), tokio::time::Instant::now());
+    reconciler
+        .flush_ready(&app.state.queue, tokio::time::Instant::now())
+        .await;
+
+    let status_after_flush: String =
+        sqlx::query_scalar("SELECT status FROM inbox_files WHERE file_path = $1")
+            .bind(&canonical_str)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert_eq!(status_after_flush, "skipped");
+
+    let jobs_count: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(jobs_count, 0, "skipped generation must not be re-queued");
+}
+
+#[sqlx::test]
+async fn hardcover_sync_reread_and_unacknowledged_update_do_not_corrupt_reads_or_checkpoint(pool: PgPool) {
+    use std::sync::atomic::AtomicUsize;
+
+    use app::domain::hardcover::HardcoverClient;
+    use app::jobs::HardcoverSyncJob;
+    use axum::{Json, Router, extract::State as AxumState, http::StatusCode, routing::post};
+
+    #[derive(Clone)]
+    struct MockState {
+        mode: Arc<AtomicUsize>,
+        insert_calls: Arc<AtomicUsize>,
+        update_calls: Arc<AtomicUsize>,
+    }
+
+    async fn mock_hc(
+        AxumState(st): AxumState<MockState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, Json<serde_json::Value>) {
+        let q = body["query"].as_str().unwrap_or("");
+        let mode = st.mode.load(Ordering::Acquire);
+
+        if q.contains("me { id username }") {
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "me": [{ "id": 1, "username": "tester" }] } })),
+            );
+        }
+        if q.contains("GetUserBooks") {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "data": {
+                        "me": [{
+                            "user_books": [{
+                                "id": 777,
+                                "book_id": 42,
+                                "status_id": 2,
+                                "user_book_reads": [{
+                                    "id": 999,
+                                    "edition_id": 420,
+                                    "started_at": "2020-01-01",
+                                    "finished_at": "2020-02-01",
+                                    "progress_pages": 300
+                                }]
+                            }]
+                        }]
+                    }
+                })),
+            );
+        }
+        if q.contains("GetUserBookLatestRead") {
+            let mut reads = vec![json!({
+                "id": 999,
+                "edition_id": 420,
+                "started_at": "2020-01-01",
+                "finished_at": "2020-02-01",
+                "progress_pages": 300
+            })];
+            if st.insert_calls.load(Ordering::Acquire) > 0 {
+                reads.insert(
+                    0,
+                    json!({
+                        "id": 1001,
+                        "edition_id": 420,
+                        "started_at": null,
+                        "finished_at": null,
+                        "progress_pages": 60
+                    }),
+                );
+            }
+            return (StatusCode::OK, Json(json!({ "data": { "user_book_reads": reads } })));
+        }
+        if q.contains("UpsertUserBook(") {
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "insert_user_book": { "id": 777, "error": null } } })),
+            );
+        }
+        if q.contains("UpsertUserBookRead") {
+            st.insert_calls.fetch_add(1, Ordering::AcqRel);
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "insert_user_book_read": { "id": 1001 } } })),
+            );
+        }
+        if q.contains("UpdateUserBookRead") {
+            st.update_calls.fetch_add(1, Ordering::AcqRel);
+            if mode == 1 {
+                // Null mutation response -> must be treated as unacknowledged failure.
+                return (
+                    StatusCode::OK,
+                    Json(json!({ "data": { "update_user_book_read": null } })),
+                );
+            }
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "update_user_book_read": { "id": 1001 } } })),
+            );
+        }
+        (StatusCode::OK, Json(json!({ "data": {} })))
+    }
+
+    let st = MockState {
+        mode: Arc::new(AtomicUsize::new(0)),
+        insert_calls: Arc::new(AtomicUsize::new(0)),
+        update_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let router = Router::new().route("/graphql", post(mock_hc)).with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let app = TestApp::new(pool);
+    let user = app.create_reader().await;
+    let sealed = app.state.keys.encrypt_secret("hc-secret-token").unwrap();
+    sqlx::query(
+        "INSERT INTO service_credentials (service, user_id, username, password_hash)
+         VALUES ('hardcover', $1, 'tester', $2)",
+    )
+    .bind(user.id)
+    .bind(sealed)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let book_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO books (id, status, title, hardcover_book_id, hardcover_edition_id, page_count, created_by)
+         VALUES ($1, 'organized', 'Reread Book', 42, 420, 300, $2)",
+    )
+    .bind(book_id)
+    .bind(user.id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reading_progress (book_id, user_id, document, device, progress, percentage, timestamp)
+         VALUES ($1, $2, 'doc', 'dev', '0.2', 0.2, 1)",
+    )
+    .bind(book_id)
+    .bind(user.id)
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    let hc = HardcoverClient::with_endpoint(format!("http://{addr}/graphql"));
+
+    // Remote has only a completed historical read (999); sync must insert a new read (1001), not overwrite 999.
+    HardcoverSyncJob { user_id: Some(user.id) }
+        .handle_with_client(&app.pool, &app.state.keys, &hc)
+        .await
+        .expect("reread insert succeeds");
+    assert_eq!(st.insert_calls.load(Ordering::Acquire), 1);
+    assert_eq!(st.update_calls.load(Ordering::Acquire), 0);
+
+    // Now advance local progress and have UpdateUserBookRead return null -> must fail & NOT checkpoint 0.6.
+    sqlx::query("UPDATE reading_progress SET percentage = 0.6, timestamp = 2 WHERE book_id = $1 AND user_id = $2")
+        .bind(book_id)
+        .bind(user.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    st.mode.store(1, Ordering::Release);
+    let err = HardcoverSyncJob { user_id: Some(user.id) }
+        .handle_with_client(&app.pool, &app.state.keys, &hc)
+        .await
+        .expect_err("unacknowledged update must fail");
+    assert!(err.to_string().contains("acknowledge"));
+
+    let checkpoint_pct: f64 = sqlx::query_scalar(
+        "SELECT last_progress::float8 FROM hardcover_sync_log WHERE book_id = $1 AND user_id = $2",
+    )
+    .bind(book_id)
+    .bind(user.id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    assert!((checkpoint_pct - 0.2).abs() < 0.001, "must keep previous checkpoint 0.2");
+
+    server.abort();
+}
+
+#[sqlx::test]
+async fn pending_file_cleanup_reconciles_unreferenced_and_preserves_referenced_files(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let admin = app.create_admin().await;
+    let book_id = Uuid::new_v4();
+    let book_dir = app.library_dir.join("Author").join("Book");
+    std::fs::create_dir_all(&book_dir).unwrap();
+
+    let unreferenced = book_dir.join("orphan.epub");
+    let referenced = book_dir.join("kept.epub");
+    std::fs::write(&unreferenced, b"orphan").unwrap();
+    std::fs::write(&referenced, b"kept").unwrap();
+
+    sqlx::query("INSERT INTO books (id, status, title, created_by) VALUES ($1, 'organized', 'Kept', $2)")
+        .bind(book_id)
+        .bind(admin.id)
+        .execute(&app.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO book_files (book_id, format, original_name, storage_path, file_size)
+         VALUES ($1, 'epub', 'kept.epub', $2, 4)",
+    )
+    .bind(book_id)
+    .bind(referenced.to_string_lossy().to_string())
+    .execute(&app.pool)
+    .await
+    .unwrap();
+
+    app::jobs::maintenance::record_pending_file_cleanups(
+        &app.pool,
+        Some(book_id),
+        &[unreferenced.clone(), referenced.clone()],
+        true,
+    )
+    .await
+    .unwrap();
+
+    let cleaned = app::jobs::maintenance::reconcile_pending_file_cleanups(
+        &app.pool,
+        &app.inbox_dir,
+        &app.library_dir,
+    )
+    .await
+    .unwrap();
+    assert_eq!(cleaned, 1);
+    assert!(!unreferenced.exists(), "unreferenced file must be removed");
+    assert!(referenced.exists(), "DB-referenced file must be preserved");
+
+    let remaining_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM pending_file_cleanups")
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
+    assert_eq!(remaining_rows, 0);
+
+    // Verify stale temp file cleanup removes old .tmp files.
+    let stale_upload = app.inbox_dir.join(".upload-stale.tmp");
+    std::fs::write(&stale_upload, b"stale").unwrap();
+    let removed_tmp = app::jobs::maintenance::cleanup_stale_temp_files(
+        &app.inbox_dir,
+        &app.library_dir,
+        Duration::from_secs(0),
+    )
+    .await
+    .unwrap();
+    assert!(removed_tmp >= 1);
+    assert!(!stale_upload.exists());
 }

@@ -11,7 +11,7 @@ use utoipa::ToSchema;
 use crate::auth::extractors::{
     SESSION_COOKIE_NAME, SessionUser, build_session_cookie, clear_session_cookie, extract_client_ip,
 };
-use crate::crypto::{hash_password, session_tag, verify_dummy_password, verify_password};
+use crate::crypto::{hash_password, session_tag, verify_password};
 use crate::db::models::User;
 use crate::db::repos::users;
 use crate::error::{AppError, AppResult};
@@ -99,16 +99,17 @@ pub async fn sign_in(
     State(state): State<AppState>,
     jar: SignedCookieJar,
     headers: HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(body): Json<SignInRequest>,
 ) -> AppResult<Response> {
     let email = body.email.trim().to_lowercase();
     let Some(user) = users::find_by_email(&state.pool, &email).await? else {
-        verify_dummy_password(body.password).await;
+        state.keys.verify_dummy_password(body.password).await;
         return Err(AppError::Unauthorized("Invalid email or password".into()));
     };
 
     if user.banned {
-        verify_dummy_password(body.password).await;
+        state.keys.verify_dummy_password(body.password).await;
         return Err(AppError::Unauthorized("Invalid email or password".into()));
     }
 
@@ -116,12 +117,30 @@ pub async fn sign_in(
         return Err(AppError::Unauthorized("Invalid email or password".into()));
     }
 
-    // Rotate any existing session cookie on sign-in.
+    // Rotate any existing session cookie on sign-in and close any SSE streams bound to it.
     if let Some(old) = jar.get(SESSION_COOKIE_NAME) {
-        let _ = state.sessions.destroy(old.value()).await;
+        let old_sid = old.value().to_owned();
+        if let Ok(Some(old_row)) = state.sessions.read(&old_sid).await
+            && let Some(old_uid) = old_row.user_id
+        {
+            let _ = state.sessions.destroy(&old_sid).await;
+            realtime::publish(
+                &state.pool,
+                &RealtimeEvent::SessionRevoked {
+                    user_id: old_uid,
+                    reason: "signed_out".to_owned(),
+                    revoked_session_tag: Some(session_tag(&old_sid)),
+                    keep_session_tag: None,
+                },
+            )
+            .await;
+        } else {
+            let _ = state.sessions.destroy(&old_sid).await;
+        }
     }
 
-    let ip = extract_client_ip(&headers, &state);
+    let peer_ip = peer.map(|p| p.0.0.ip());
+    let ip = extract_client_ip(&headers, peer_ip, &state);
     let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
     let session_id = state.sessions.create(user.id, ip.as_deref(), ua).await?;
     let cookie = build_session_cookie(
@@ -149,8 +168,8 @@ pub async fn sign_in(
 pub async fn sign_out(State(state): State<AppState>, jar: SignedCookieJar) -> AppResult<Response> {
     if let Some(cookie) = jar.get(SESSION_COOKIE_NAME) {
         let sid = cookie.value().to_owned();
-        if let Ok(Some(row)) = state.sessions.read(&sid).await {
-            let _ = state.sessions.destroy(&sid).await;
+        if let Some(row) = state.sessions.read(&sid).await? {
+            state.sessions.destroy(&sid).await?;
             if let Some(uid) = row.user_id {
                 realtime::publish(
                     &state.pool,
@@ -208,7 +227,10 @@ pub async fn update_profile(
         return Err(AppError::BadRequest("Invalid display name".into()));
     }
 
-    let updated = users::update_name(&state.pool, session_user.user.id, &name).await?;
+    let Some(updated) = users::update_name(&state.pool, session_user.user.id, &name).await? else {
+        return Err(AppError::NotFound("User not found".into()));
+    };
+    state.cache.invalidate_opds().await;
     Ok(Json(AuthSessionResponse {
         user: AuthUserDto::from(&updated),
         session_tag: session_tag(&session_user.session_id),
@@ -231,6 +253,7 @@ pub async fn change_password(
     session_user: SessionUser,
     jar: SignedCookieJar,
     headers: HeaderMap,
+    peer: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(body): Json<ChangePasswordRequest>,
 ) -> AppResult<Response> {
     if !verify_password(body.current_password, session_user.user.password.clone()).await {
@@ -247,21 +270,49 @@ pub async fn change_password(
     }
 
     let hashed = hash_password(body.new_password, state.keys.argon2_params.clone()).await?;
-    users::update_password(&state.pool, session_user.user.id, &hashed).await?;
+    let peer_ip = peer.map(|p| p.0.0.ip());
+    let ip = extract_client_ip(&headers, peer_ip, &state);
+    let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+    let new_sid = uuid::Uuid::new_v4().simple().to_string();
+    let lifetime_secs = state.sessions.lifetime_secs() as f64;
+
+    let mut tx = state.pool.begin().await?;
+    sqlx::query("UPDATE users SET password = $2, updated_at = now() WHERE id = $1")
+        .bind(session_user.user.id)
+        .bind(&hashed)
+        .execute(&mut *tx)
+        .await?;
 
     if body.revoke_other_sessions {
-        let keep_tag = session_tag(&session_user.session_id);
-        state
-            .sessions
-            .destroy_others(session_user.user.id, &session_user.session_id)
+        sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+            .bind(session_user.user.id)
+            .execute(&mut *tx)
             .await?;
+    } else {
+        sqlx::query("DELETE FROM sessions WHERE id = $1")
+            .bind(&session_user.session_id)
+            .execute(&mut *tx)
+            .await?;
+    }
 
-        // Rotate current session token as well and notify sibling tabs.
-        let ip = extract_client_ip(&headers, &state);
-        let ua = headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
-        let new_sid = state.sessions.create(session_user.user.id, ip.as_deref(), ua).await?;
-        let _ = state.sessions.destroy(&session_user.session_id).await;
+    sqlx::query(
+        "INSERT INTO sessions (id, user_id, ip_address, user_agent, payload, last_activity, created_at, expires_at)
+         VALUES ($1, $2, $3, $4, $5, now(), now(), now() + ($6 * interval '1 second'))",
+    )
+    .bind(&new_sid)
+    .bind(session_user.user.id)
+    .bind(ip.as_deref())
+    .bind(ua)
+    .bind(serde_json::json!({ "user_id": session_user.user.id }))
+    .bind(lifetime_secs)
+    .execute(&mut *tx)
+    .await?;
 
+    tx.commit().await?;
+
+    if body.revoke_other_sessions {
+        state.sessions.evict_others(session_user.user.id, &new_sid);
+        let keep_tag = session_tag(&new_sid);
         realtime::publish(
             &state.pool,
             &RealtimeEvent::SessionRevoked {
@@ -272,16 +323,26 @@ pub async fn change_password(
             },
         )
         .await;
-
-        let cookie = build_session_cookie(
-            new_sid,
-            state.sessions.lifetime_secs(),
-            state.config.session_cookie_secure,
-        );
-        return Ok((jar.add(cookie), Json(OkResponse { ok: true })).into_response());
+    } else {
+        state.sessions.evict(&session_user.session_id);
+        realtime::publish(
+            &state.pool,
+            &RealtimeEvent::SessionRevoked {
+                user_id: session_user.user.id,
+                reason: "signed_out".to_owned(),
+                revoked_session_tag: Some(session_tag(&session_user.session_id)),
+                keep_session_tag: None,
+            },
+        )
+        .await;
     }
 
-    Ok(Json(OkResponse { ok: true }).into_response())
+    let cookie = build_session_cookie(
+        new_sid,
+        state.sessions.lifetime_secs(),
+        state.config.session_cookie_secure,
+    );
+    Ok((jar.add(cookie), Json(OkResponse { ok: true })).into_response())
 }
 
 #[utoipa::path(

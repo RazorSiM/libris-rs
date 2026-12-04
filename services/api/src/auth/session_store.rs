@@ -36,18 +36,21 @@ impl SmartPgSessionStore {
     }
 
     pub fn lifetime_secs(&self) -> i64 {
-        self.lifetime.as_secs() as i64
+        i64::try_from(self.lifetime.as_secs()).unwrap_or(i64::MAX)
     }
 
     pub fn evict(&self, id: &str) {
-        self.last_writes.write().unwrap_or_else(|e| e.into_inner()).remove(id);
-    }
-
-    pub fn evict_others(&self, except: &str) {
         self.last_writes
             .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|k, _| k == except);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(id);
+    }
+
+    pub fn evict_others(&self, user_id: i64, except: &str) {
+        self.last_writes
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .retain(|k, (_, uid)| k == except || *uid != Some(user_id));
     }
 
     pub async fn read(&self, id: &str) -> AppResult<Option<SessionRow>> {
@@ -146,7 +149,7 @@ impl SmartPgSessionStore {
             .bind(except)
             .execute(&self.pool)
             .await?;
-        self.evict_others(except);
+        self.evict_others(user_id, except);
         Ok(())
     }
 

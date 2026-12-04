@@ -54,10 +54,107 @@
  */
 export const SESSION_ROTATION_GRACE_MS = 2000;
 
+const BROADCAST_CHANNEL_NAME = "libris:session-rotation";
+const ROTATION_STORAGE_KEY = "libris:session-rotation:ts";
+const REMOTE_ROTATION_TIMEOUT_MS = 10_000;
+
 /** The rotation currently on the wire, resolving to whether it succeeded. */
 let pending: Promise<boolean> | null = null;
 /** When the last SUCCESSFUL rotation settled. A failed one rotates nothing. */
 let succeededAt = 0;
+
+let remotePending: Promise<boolean> | null = null;
+let resolveRemotePending: ((ok: boolean) => void) | null = null;
+let remotePendingTimer: ReturnType<typeof setTimeout> | null = null;
+let channel: BroadcastChannel | null = null;
+
+type RotationMessage =
+  | { type: "start" }
+  | { type: "done"; succeededAt: number }
+  | { type: "end" };
+
+function clearRemotePending(ok: boolean) {
+  if (remotePendingTimer !== null) {
+    clearTimeout(remotePendingTimer);
+    remotePendingTimer = null;
+  }
+  const resolve = resolveRemotePending;
+  resolveRemotePending = null;
+  remotePending = null;
+  resolve?.(ok);
+}
+
+function startRemotePending() {
+  if (remotePending) return;
+  remotePending = new Promise<boolean>((resolve) => {
+    resolveRemotePending = resolve;
+    remotePendingTimer = setTimeout(() => {
+      clearRemotePending(false);
+    }, REMOTE_ROTATION_TIMEOUT_MS);
+  });
+}
+
+function readStoredSucceededAt(): number {
+  try {
+    if (typeof localStorage === "undefined") return 0;
+    const raw = localStorage.getItem(ROTATION_STORAGE_KEY);
+    if (!raw) return 0;
+    const parsed = Number(raw);
+    return Number.isFinite(parsed) ? parsed : 0;
+  } catch {
+    return 0;
+  }
+}
+
+function writeStoredSucceededAt(ts: number) {
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(ROTATION_STORAGE_KEY, String(ts));
+    }
+  } catch {
+    // Ignore storage access errors (e.g. private mode / SSR).
+  }
+}
+
+function ensureChannel(): BroadcastChannel | null {
+  if (channel) return channel;
+  try {
+    if (typeof BroadcastChannel === "undefined") return null;
+    const bc = new BroadcastChannel(BROADCAST_CHANNEL_NAME);
+    bc.addEventListener("message", (event: MessageEvent<RotationMessage>) => {
+      const msg = event.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "start") {
+        startRemotePending();
+      } else if (msg.type === "done") {
+        const ts = typeof msg.succeededAt === "number" ? msg.succeededAt : Date.now();
+        if (ts > succeededAt) succeededAt = ts;
+        clearRemotePending(true);
+      } else if (msg.type === "end") {
+        clearRemotePending(false);
+      }
+    });
+    channel = bc;
+    return bc;
+  } catch {
+    return null;
+  }
+}
+
+function broadcast(msg: RotationMessage) {
+  try {
+    ensureChannel()?.postMessage(msg);
+  } catch {
+    // Ignore BroadcastChannel errors.
+  }
+}
+
+ensureChannel();
+
+function isWithinGraceWindow(): boolean {
+  const latest = Math.max(succeededAt, readStoredSucceededAt());
+  return Date.now() - latest < SESSION_ROTATION_GRACE_MS;
+}
 
 /**
  * Declare that `work` replaces this tab's session token.
@@ -67,12 +164,18 @@ let succeededAt = 0;
  * into a mutation without changing its result or its error.
  */
 export function trackSessionRotation<T>(work: Promise<T>): Promise<T> {
+  broadcast({ type: "start" });
   const settled = work.then(
     () => {
       succeededAt = Date.now();
+      writeStoredSucceededAt(succeededAt);
+      broadcast({ type: "done", succeededAt });
       return true;
     },
-    () => false,
+    () => {
+      broadcast({ type: "end" });
+      return false;
+    },
   );
   pending = settled;
   void settled.finally(() => {
@@ -83,9 +186,9 @@ export function trackSessionRotation<T>(work: Promise<T>): Promise<T> {
   return work;
 }
 
-/** Whether this tab is replacing its own credential right now, or just did. */
+/** Whether this tab (or a sibling tab) is replacing its credential right now, or just did. */
 export function isRotatingSession(): boolean {
-  return pending !== null || Date.now() - succeededAt < SESSION_ROTATION_GRACE_MS;
+  return pending !== null || remotePending !== null || isWithinGraceWindow();
 }
 
 /**
@@ -98,11 +201,20 @@ export function isRotatingSession(): boolean {
  */
 export function sessionRotationSettled(): Promise<boolean> {
   if (pending) return pending;
-  return Promise.resolve(Date.now() - succeededAt < SESSION_ROTATION_GRACE_MS);
+  if (remotePending) return remotePending;
+  return Promise.resolve(isWithinGraceWindow());
 }
 
 /** Forget everything. Tests and teardown only. */
 export function resetSessionRotation(): void {
   pending = null;
   succeededAt = 0;
+  clearRemotePending(false);
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.removeItem(ROTATION_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage access errors.
+  }
 }

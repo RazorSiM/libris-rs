@@ -5,7 +5,6 @@ use std::time::Duration;
 use bytes::Bytes;
 use moka::future::Cache;
 use sqlx::PgPool;
-use sqlx::postgres::PgListener;
 
 const MAX_L1_ENTRIES: u64 = 1024;
 const L1_TTL: Duration = Duration::from_secs(60);
@@ -56,27 +55,29 @@ impl RouteCache {
     }
 
     pub async fn sync_epochs(&self) {
-        if let Ok(rows) = sqlx::query_as::<_, (String, i64)>("SELECT namespace, epoch FROM cache_epochs")
+        match sqlx::query_as::<_, (String, i64)>("SELECT namespace, epoch FROM cache_epochs")
             .fetch_all(&self.pool)
             .await
         {
-            for (ns, ep) in rows {
-                let ep_u64 = ep.max(1) as u64;
-                match ns.as_str() {
-                    "opds" => {
-                        let prev = self.opds_epoch.swap(ep_u64, Ordering::Relaxed);
-                        if prev != ep_u64 {
-                            self.l1.invalidate_all();
+            Ok(rows) => {
+                for (ns, ep) in rows {
+                    let ep_u64 = u64::try_from(ep.max(1)).unwrap_or(1);
+                    match ns.as_str() {
+                        "opds" => {
+                            let prev = self.opds_epoch.fetch_max(ep_u64, Ordering::AcqRel);
+                            if ep_u64 > prev {
+                                self.l1.invalidate_all();
+                            }
                         }
-                    }
-                    "stats" => {
-                        let prev = self.stats_epoch.swap(ep_u64, Ordering::Relaxed);
-                        if prev != ep_u64 {
-                            self.l1.invalidate_all();
+                        "stats" => {
+                            self.stats_epoch.fetch_max(ep_u64, Ordering::AcqRel);
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "Failed to sync route cache epochs");
             }
         }
     }
@@ -88,7 +89,6 @@ impl RouteCache {
 
     pub async fn invalidate_stats(&self) {
         Self::bump_epoch_db(&self.pool, "stats", Some(&self.stats_epoch)).await;
-        self.l1.invalidate_all();
     }
 
     pub async fn invalidate_opds_and_stats(&self) {
@@ -120,50 +120,73 @@ impl RouteCache {
         .fetch_one(pool)
         .await;
 
-        if let Ok(ep) = res
-            && let Some(atom) = local
-        {
-            atom.store(ep.max(1) as u64, Ordering::Relaxed);
+        match res {
+            Ok(ep) => {
+                if let Some(atom) = local {
+                    let ep_u64 = u64::try_from(ep.max(1)).unwrap_or(1);
+                    atom.fetch_max(ep_u64, Ordering::AcqRel);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(namespace, error = %err, "Failed to bump route cache epoch");
+            }
         }
 
-        let _ = sqlx::query("SELECT pg_notify('libris_cache_invalidate', $1)")
+        if let Err(err) = sqlx::query("SELECT pg_notify('libris_cache_invalidate', $1)")
             .bind(namespace)
             .execute(pool)
-            .await;
+            .await
+        {
+            tracing::warn!(namespace, error = %err, "Failed to notify libris_cache_invalidate");
+        }
     }
 
     pub fn spawn_listener(&self) -> tokio::task::JoinHandle<()> {
+        struct AbortOnDrop(tokio::task::JoinHandle<()>);
+        impl Drop for AbortOnDrop {
+            fn drop(&mut self) {
+                self.0.abort();
+            }
+        }
+
         let cache = self.clone();
         tokio::spawn(async move {
             cache.sync_epochs().await;
-            let mut fallback = tokio::time::interval(Duration::from_secs(5));
-            fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+            let fallback_cache = cache.clone();
+            let _fallback_guard = AbortOnDrop(tokio::spawn(async move {
+                let mut fallback = tokio::time::interval_at(
+                    tokio::time::Instant::now() + Duration::from_secs(5),
+                    Duration::from_secs(5),
+                );
+                fallback.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    fallback.tick().await;
+                    fallback_cache.sync_epochs().await;
+                }
+            }));
 
             loop {
-                match PgListener::connect_with(&cache.pool).await {
+                match crate::db::connect_listener(&cache.pool).await {
                     Ok(mut listener) => {
                         if let Err(err) = listener.listen("libris_cache_invalidate").await {
                             tracing::warn!(error = %err, "Failed to listen on libris_cache_invalidate");
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             continue;
                         }
+                        cache.sync_epochs().await;
                         loop {
-                            tokio::select! {
-                                _ = fallback.tick() => {
-                                    cache.sync_epochs().await;
-                                }
-                                msg = listener.recv() => {
-                                    match msg {
-                                        Ok(_) => cache.sync_epochs().await,
-                                        Err(err) => {
-                                            tracing::warn!(error = %err, "Cache PgListener disconnected");
-                                            break;
-                                        }
-                                    }
+                            match listener.try_recv().await {
+                                Ok(Some(_) | None) => cache.sync_epochs().await,
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "Cache PgListener disconnected");
+                                    tokio::time::sleep(Duration::from_secs(2)).await;
+                                    break;
                                 }
                             }
                         }
                     }
+                    Err(sqlx::Error::PoolClosed) => break,
                     Err(err) => {
                         tracing::warn!(error = %err, "Cache PgListener connect failed");
                         tokio::time::sleep(Duration::from_secs(2)).await;

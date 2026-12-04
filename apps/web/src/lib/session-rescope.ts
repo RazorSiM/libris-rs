@@ -23,15 +23,26 @@
 
 import { useAuth } from "~/composables/useAuth";
 
+export type SessionCheckOutcome = "valid" | "invalid" | "error";
+
 type Rescope = () => void | Promise<void>;
+type Verifier = () => Promise<SessionCheckOutcome>;
 
 let rescope: Rescope | null = null;
 let running: Promise<void> | null = null;
+let verifier: Verifier | null = null;
+let verifying: Promise<SessionCheckOutcome> | null = null;
 
 /** Install the handler. Passing null removes it (tests, teardown). */
 export function setSessionRescope(handler: Rescope | null): void {
   rescope = handler;
   running = null;
+}
+
+/** Install the session verifier. Passing null removes it (tests, teardown). */
+export function setSessionVerifier(handler: Verifier | null): void {
+  verifier = handler;
+  verifying = null;
 }
 
 /**
@@ -81,4 +92,26 @@ export function installSessionRescope(): void {
   setSessionRescope(async () => {
     await useAuth().refresh();
   });
+}
+
+/**
+ * Probe the session endpoint with the browser's current cookie before deciding
+ * whether a closed SSE stream means the user was actually signed out.
+ */
+export function verifyCurrentSession(): Promise<SessionCheckOutcome> {
+  const handler = verifier;
+  if (!handler) return Promise.resolve("invalid");
+  if (verifying) return verifying;
+
+  verifying = handler()
+    .catch((): SessionCheckOutcome => "error")
+    .finally(() => {
+      verifying = null;
+    });
+
+  return verifying;
+}
+
+export function installSessionVerifier(): void {
+  setSessionVerifier(() => useAuth().verifySession());
 }

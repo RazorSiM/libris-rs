@@ -38,6 +38,9 @@ pub enum AppError {
     TooManyRequests(String),
 
     #[error("{0}")]
+    PayloadTooLarge(String),
+
+    #[error("{0}")]
     ServiceUnavailable(String),
 
     #[error("{0}")]
@@ -74,6 +77,7 @@ impl IntoResponse for AppError {
             Self::Conflict(m) => (StatusCode::CONFLICT, m.clone(), None),
             Self::Unprocessable(m) => (StatusCode::UNPROCESSABLE_ENTITY, m.clone(), None),
             Self::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m.clone(), None),
+            Self::PayloadTooLarge(m) => (StatusCode::PAYLOAD_TOO_LARGE, m.clone(), None),
             Self::ServiceUnavailable(m) => (StatusCode::SERVICE_UNAVAILABLE, m.clone(), None),
             Self::Internal(m) => {
                 tracing::error!(error = %m, "Internal server error");
@@ -99,10 +103,34 @@ impl IntoResponse for AppError {
                     None,
                 )
             }
-            Self::Zip(err) => (StatusCode::BAD_REQUEST, format!("Invalid EPUB archive: {err}"), None),
+            Self::Zip(zip::result::ZipError::Io(io_err)) => {
+                tracing::error!(error = %io_err, "EPUB archive I/O error");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_owned(),
+                    None,
+                )
+            }
+            Self::Zip(_) => (StatusCode::BAD_REQUEST, "Invalid EPUB archive".to_owned(), None),
         };
 
         (status, Json(ErrorResponse { error: message, code })).into_response()
+    }
+}
+
+pub fn is_unique_violation(err: &AppError, constraint: Option<&str>) -> bool {
+    let AppError::Sqlx(sqlx_err) = err else {
+        return false;
+    };
+    let Some(db_err) = sqlx_err.as_database_error() else {
+        return false;
+    };
+    if db_err.code().as_deref() != Some("23505") {
+        return false;
+    }
+    match constraint {
+        Some(name) => db_err.constraint() == Some(name),
+        None => true,
     }
 }
 

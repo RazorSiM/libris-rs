@@ -29,6 +29,8 @@ x-libris-common: &libris-common
   image: ${LIBRIS_IMAGE:-ghcr.io/razgraf/libris-rs:latest}
   # build: .
   restart: unless-stopped
+  # Must exceed SHUTDOWN_DRAIN_TIMEOUT_SECS + post-drain lease release (2s) + Tokio runtime shutdown (5s).
+  stop_grace_period: ${LIBRIS_STOP_GRACE_PERIOD:-35s}
   environment: &libris-env
     APP_NAME: ${APP_NAME:-Libris}
     APP_ENV: production
@@ -52,6 +54,7 @@ x-libris-common: &libris-common
     # Optional runtime memory/concurrency tuning:
     # TOKIO_WORKER_THREADS: 2
     # MIMALLOC_PURGE_DELAY: 100
+    SHUTDOWN_DRAIN_TIMEOUT_SECS: ${SHUTDOWN_DRAIN_TIMEOUT_SECS:-20}
 
 services:
   postgres:

@@ -1,16 +1,20 @@
 use std::path::Path;
 
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{HeaderMap, header};
+use axum::http::header;
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
 use serde::Deserialize;
 use uuid::Uuid;
 
 use crate::auth::extractors::{ApiCaller, OpdsUser};
-use crate::db::repos::{books as books_repo, escape_like, opds as opds_repo};
+use crate::db::repos::{
+    books as books_repo, escape_like,
+    opds::{self as opds_repo, OpdsFilter, OpdsSort},
+};
 use crate::domain::paths::{assert_path_within_root, sanitize_filename};
 use crate::error::{AppError, AppResult};
+use crate::http::handlers::inbox::image_mime_for_path;
 use crate::http::handlers::library::stream_epub_download;
 use crate::state::AppState;
 
@@ -19,36 +23,36 @@ const OPDS_MIME_ACQUISITION: &str = "application/atom+xml;profile=opds-catalog;k
 const OPDS_MIME_OPENSEARCH: &str = "application/opensearchdescription+xml";
 
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\t' | '\n' | '\r' => out.push(ch),
+            c if (c as u32) < 0x20 => {} // Strip illegal XML 1.0 control characters.
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn percent_encode_segment(s: &str) -> String {
-    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
-}
-
-fn base_url(headers: &HeaderMap, state: &AppState) -> String {
-    if let Some(host) = headers.get(header::HOST).and_then(|v| v.to_str().ok()) {
-        let host = host.trim();
-        if !host.is_empty() && !host.contains(['<', '>', '"', '\'', '&']) {
-            let proto = headers
-                .get("x-forwarded-proto")
-                .and_then(|v| v.to_str().ok())
-                .map(str::trim)
-                .filter(|p| *p == "http" || *p == "https")
-                .unwrap_or_else(|| {
-                    if state.config.app_url.starts_with("https://") {
-                        "https"
-                    } else {
-                        "http"
-                    }
-                });
-            return format!("{proto}://{host}");
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
         }
     }
+    out
+}
+
+fn base_url(state: &AppState) -> String {
     state.config.app_url.trim_end_matches('/').to_owned()
 }
 
@@ -103,7 +107,7 @@ fn book_entry(
     title: &str,
     author: Option<&str>,
     summary: Option<&str>,
-    has_cover: bool,
+    cover_path: Option<&str>,
     file_id: Option<&str>,
 ) -> String {
     let author_xml = author
@@ -112,11 +116,13 @@ fn book_entry(
     let summary_xml = summary
         .map(|s| format!("\n    <summary>{}</summary>", xml_escape(s)))
         .unwrap_or_default();
-    let cover_xml = if has_cover {
+    let cover_xml = if let Some(cp) = cover_path {
+        let mime = image_mime_for_path(Path::new(cp));
         format!(
-            "\n    <link rel=\"http://opds-spec.org/image\" href=\"{}/opds/covers/{}\" type=\"image/jpeg\"/>",
+            "\n    <link rel=\"http://opds-spec.org/image\" href=\"{}/opds/covers/{}\" type=\"{}\"/>",
             xml_escape(base),
-            xml_escape(id)
+            xml_escape(id),
+            mime,
         )
     } else {
         String::new()
@@ -164,11 +170,10 @@ async fn cached_xml(
 async fn query_entries(
     state: &AppState,
     base: &str,
-    where_sql: &str,
-    bind_val: Option<&str>,
-    order_sql: &str,
+    filter: OpdsFilter<'_>,
+    sort: OpdsSort,
 ) -> AppResult<Vec<String>> {
-    let rows = opds_repo::query_acquisition_books(&state.pool, where_sql, bind_val, order_sql).await?;
+    let rows = opds_repo::query_acquisition_books(&state.pool, filter, sort).await?;
     Ok(rows
         .into_iter()
         .map(|r| {
@@ -178,15 +183,15 @@ async fn query_entries(
                 &r.title,
                 r.author.as_deref(),
                 r.description.as_deref(),
-                r.has_cover,
+                r.cover_path.as_deref(),
                 r.file_id.as_deref(),
             )
         })
         .collect())
 }
 
-pub async fn root(OpdsUser(user): OpdsUser, State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+pub async fn root(OpdsUser(user): OpdsUser, State(state): State<AppState>) -> AppResult<Response> {
+    let base = base_url(&state);
     let b = base.clone();
     cached_xml(&state, user.id, &base, "/opds", OPDS_MIME_NAVIGATION, async move {
         let entries = vec![
@@ -244,23 +249,12 @@ pub async fn root(OpdsUser(user): OpdsUser, State(state): State<AppState>, heade
     .await
 }
 
-pub async fn new_arrivals(
-    OpdsUser(user): OpdsUser,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+pub async fn new_arrivals(OpdsUser(user): OpdsUser, State(state): State<AppState>) -> AppResult<Response> {
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     cached_xml(&state, user.id, &base, "/opds/new", OPDS_MIME_ACQUISITION, async move {
-        let entries = query_entries(
-            &st,
-            &b,
-            "true",
-            None,
-            "b.approved_at DESC NULLS LAST, b.created_at DESC",
-        )
-        .await?;
+        let entries = query_entries(&st, &b, OpdsFilter::All, OpdsSort::ApprovedDesc).await?;
         Ok(wrap_feed(
             "urn:libris:opds:new",
             "New Arrivals",
@@ -274,8 +268,8 @@ pub async fn new_arrivals(
     .await
 }
 
-pub async fn books(OpdsUser(user): OpdsUser, State(state): State<AppState>, headers: HeaderMap) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+pub async fn books(OpdsUser(user): OpdsUser, State(state): State<AppState>) -> AppResult<Response> {
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     cached_xml(
@@ -285,7 +279,7 @@ pub async fn books(OpdsUser(user): OpdsUser, State(state): State<AppState>, head
         "/opds/books",
         OPDS_MIME_ACQUISITION,
         async move {
-            let entries = query_entries(&st, &b, "true", None, "b.title ASC NULLS LAST").await?;
+            let entries = query_entries(&st, &b, OpdsFilter::All, OpdsSort::TitleAsc).await?;
             Ok(wrap_feed(
                 "urn:libris:opds:books",
                 "All Books",
@@ -304,17 +298,19 @@ pub async fn book_detail(
     OpdsUser(user): OpdsUser,
     State(state): State<AppState>,
     AxumPath(id): AxumPath<String>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    let Ok(_) = Uuid::parse_str(&id) else {
+    let Ok(book_uuid) = Uuid::parse_str(&id) else {
         return Err(AppError::NotFound("Book not found".into()));
     };
-    let base = base_url(&headers, &state);
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     let path_key = format!("/opds/books/{id}");
     cached_xml(&state, user.id, &base, &path_key, OPDS_MIME_ACQUISITION, async move {
-        let entries = query_entries(&st, &b, "b.id::text = $1", Some(&id), "b.created_at DESC").await?;
+        let entries = query_entries(&st, &b, OpdsFilter::ById(book_uuid), OpdsSort::TitleAsc).await?;
+        if entries.is_empty() {
+            return Err(AppError::NotFound("Book not found".into()));
+        }
         Ok(wrap_feed(
             &format!("urn:libris:opds:book:{id}"),
             "Book",
@@ -328,12 +324,8 @@ pub async fn book_detail(
     .await
 }
 
-pub async fn genres(
-    OpdsUser(user): OpdsUser,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+pub async fn genres(OpdsUser(user): OpdsUser, State(state): State<AppState>) -> AppResult<Response> {
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     cached_xml(
@@ -375,15 +367,14 @@ pub async fn genre_books(
     OpdsUser(user): OpdsUser,
     State(state): State<AppState>,
     AxumPath(slug): AxumPath<String>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     let enc = percent_encode_segment(&slug);
     let path_key = format!("/opds/genres/{enc}");
     cached_xml(&state, user.id, &base, &path_key, OPDS_MIME_ACQUISITION, async move {
-        let entries = query_entries(&st, &b, "$1 = ANY(b.genres)", Some(&slug), "b.title ASC NULLS LAST").await?;
+        let entries = query_entries(&st, &b, OpdsFilter::Genre(&slug), OpdsSort::TitleAsc).await?;
         Ok(wrap_feed(
             &format!("urn:libris:opds:genre:{slug}"),
             &slug,
@@ -397,12 +388,8 @@ pub async fn genre_books(
     .await
 }
 
-pub async fn series_list(
-    OpdsUser(user): OpdsUser,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+pub async fn series_list(OpdsUser(user): OpdsUser, State(state): State<AppState>) -> AppResult<Response> {
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     cached_xml(
@@ -444,15 +431,14 @@ pub async fn series_books(
     OpdsUser(user): OpdsUser,
     State(state): State<AppState>,
     AxumPath(name): AxumPath<String>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     let enc = percent_encode_segment(&name);
     let path_key = format!("/opds/series/{enc}");
     cached_xml(&state, user.id, &base, &path_key, OPDS_MIME_ACQUISITION, async move {
-        let entries = query_entries(&st, &b, "b.series = $1", Some(&name), "b.series_index ASC NULLS LAST").await?;
+        let entries = query_entries(&st, &b, OpdsFilter::Series(&name), OpdsSort::SeriesIndexAsc).await?;
         Ok(wrap_feed(
             &format!("urn:libris:opds:series:{name}"),
             &name,
@@ -466,12 +452,8 @@ pub async fn series_books(
     .await
 }
 
-pub async fn languages(
-    OpdsUser(user): OpdsUser,
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+pub async fn languages(OpdsUser(user): OpdsUser, State(state): State<AppState>) -> AppResult<Response> {
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     cached_xml(
@@ -513,15 +495,14 @@ pub async fn language_books(
     OpdsUser(user): OpdsUser,
     State(state): State<AppState>,
     AxumPath(code): AxumPath<String>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     let enc = percent_encode_segment(&code);
     let path_key = format!("/opds/languages/{enc}");
     cached_xml(&state, user.id, &base, &path_key, OPDS_MIME_ACQUISITION, async move {
-        let entries = query_entries(&st, &b, "b.language = $1", Some(&code), "b.title ASC NULLS LAST").await?;
+        let entries = query_entries(&st, &b, OpdsFilter::Language(&code), OpdsSort::TitleAsc).await?;
         Ok(wrap_feed(
             &format!("urn:libris:opds:lang:{code}"),
             &code,
@@ -539,15 +520,14 @@ pub async fn author_books(
     OpdsUser(user): OpdsUser,
     State(state): State<AppState>,
     AxumPath(slug): AxumPath<String>,
-    headers: HeaderMap,
 ) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+    let base = base_url(&state);
     let b = base.clone();
     let st = state.clone();
     let enc = percent_encode_segment(&slug);
     let path_key = format!("/opds/authors/{enc}");
     cached_xml(&state, user.id, &base, &path_key, OPDS_MIME_ACQUISITION, async move {
-        let entries = query_entries(&st, &b, "b.author = $1", Some(&slug), "b.title ASC NULLS LAST").await?;
+        let entries = query_entries(&st, &b, OpdsFilter::Author(&slug), OpdsSort::TitleAsc).await?;
         Ok(wrap_feed(
             &format!("urn:libris:opds:author:{slug}"),
             &slug,
@@ -569,10 +549,9 @@ pub struct OpdsSearchQuery {
 pub async fn search(
     OpdsUser(user): OpdsUser,
     State(state): State<AppState>,
-    headers: HeaderMap,
     Query(query): Query<OpdsSearchQuery>,
 ) -> AppResult<Response> {
-    let base = base_url(&headers, &state);
+    let base = base_url(&state);
     let trimmed = query.q.as_deref().map(str::trim).unwrap_or_default().to_owned();
     if trimmed.is_empty() {
         let xml = format!(
@@ -589,29 +568,21 @@ pub async fn search(
 
     let b = base.clone();
     let st = state.clone();
-    let enc_q = percent_encode_segment(&trimmed);
+    let enc_q: String = url::form_urlencoded::byte_serialize(trimmed.as_bytes()).collect();
     let path_key = format!("/opds/search?q={enc_q}");
     cached_xml(&state, user.id, &base, &path_key, OPDS_MIME_ACQUISITION, async move {
-        let mut entries = query_entries(
+        let escaped = escape_like(&trimmed);
+        let like_term = format!("%{escaped}%");
+        let entries = query_entries(
             &st,
             &b,
-            "b.search_vector @@ websearch_to_tsquery('english', $1)",
-            Some(&trimmed),
-            "b.title ASC NULLS LAST",
+            OpdsFilter::Search {
+                query: &trimmed,
+                like_query: like_term,
+            },
+            OpdsSort::TitleAsc,
         )
         .await?;
-        if entries.is_empty() {
-            let escaped = escape_like(&trimmed);
-            let like_term = format!("%{escaped}%");
-            entries = query_entries(
-                &st,
-                &b,
-                "b.title ILIKE $1 ESCAPE '\\' OR b.author ILIKE $1 ESCAPE '\\'",
-                Some(&like_term),
-                "b.title ASC NULLS LAST",
-            )
-            .await?;
-        }
         Ok(wrap_feed(
             "urn:libris:opds:search",
             "Search Results",

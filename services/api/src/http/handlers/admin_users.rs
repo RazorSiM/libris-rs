@@ -114,7 +114,11 @@ pub async fn store(
         ));
     }
 
-    let role = if body.role == "admin" { "admin" } else { "user" };
+    let role = match body.role.as_str() {
+        "admin" => "admin",
+        "user" => "user",
+        _ => return Err(AppError::BadRequest("Invalid role (must be `user` or `admin`)".into())),
+    };
     if users::find_by_email(&state.pool, &email).await?.is_some() {
         return Err(AppError::Conflict("A user with that email already exists".into()));
     }
@@ -147,13 +151,15 @@ pub async fn update_user(
         return Err(AppError::NotFound("User not found".into()));
     };
 
-    let name = body
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&user.name)
-        .to_owned();
+    let name = if let Some(raw_name) = body.name.as_deref() {
+        let trimmed = raw_name.trim();
+        if trimmed.is_empty() || trimmed.len() > 255 {
+            return Err(AppError::BadRequest("Invalid display name".into()));
+        }
+        trimmed.to_owned()
+    } else {
+        user.name.clone()
+    };
     let email = if let Some(raw_email) = body.email.as_deref() {
         let normalized = raw_email.trim().to_lowercase();
         if normalized.is_empty() || !normalized.contains('@') {
@@ -168,7 +174,10 @@ pub async fn update_user(
         return Err(AppError::Conflict("A user with that email already exists".into()));
     }
 
-    let updated = users::update_name_and_email(&state.pool, id, &name, &email).await?;
+    let Some(updated) = users::update_name_and_email(&state.pool, id, &name, &email).await? else {
+        return Err(AppError::NotFound("User not found".into()));
+    };
+    state.cache.invalidate_opds().await;
     Ok(Json(AdminUserDto::from(&updated)))
 }
 
@@ -208,7 +217,7 @@ pub async fn set_role(
         return Err(AppError::NotFound("User not found".into()));
     };
 
-    if user.is_admin() && new_role != "admin" && active_admins <= 1 {
+    if user.is_admin() && !user.banned && new_role != "admin" && active_admins <= 1 {
         return Err(AppError::BadRequest("Cannot demote the last active admin".into()));
     }
 
@@ -354,7 +363,21 @@ pub async fn set_password(
     }
 
     let hashed = hash_password(body.new_password, state.keys.argon2_params.clone()).await?;
-    users::update_password_and_clear_sessions(&state.pool, id, &hashed).await?;
+    let mut tx = state.pool.begin().await?;
+    let res = sqlx::query("UPDATE users SET password = $2, updated_at = now() WHERE id = $1")
+        .bind(id)
+        .bind(&hashed)
+        .execute(&mut *tx)
+        .await?;
+    if res.rows_affected() == 0 {
+        let _ = tx.rollback().await;
+        return Err(AppError::NotFound("User not found".into()));
+    }
+    sqlx::query("DELETE FROM sessions WHERE user_id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
 
     realtime::publish(
         &state.pool,
@@ -420,6 +443,7 @@ pub async fn destroy(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    state.cache.invalidate_opds().await;
 
     realtime::publish(
         &state.pool,

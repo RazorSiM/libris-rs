@@ -80,6 +80,8 @@ function resolveInboxCover(book: {
   return null;
 }
 
+const failedFiles = computed(() => data.value?.failedFiles ?? []);
+
 const rows = computed<InboxRow[]>(() => {
   return (data.value?.data ?? []).map((book) => ({
     id: book.id,
@@ -120,10 +122,21 @@ on("book:metadata-ready", () => {
   refetchProcessing();
 });
 
+function invalidateInboxQueries() {
+  queryCache.invalidateQueries({ key: inboxKeys.list() });
+  queryCache.invalidateQueries({ key: inboxKeys.count() });
+  queryCache.invalidateQueries({ key: inboxKeys.processing() });
+}
+
 on("book:organized", () => {
   queryCache.invalidateQueries({ key: inboxKeys.list() });
   queryCache.invalidateQueries({ key: inboxKeys.count() });
   queryCache.invalidateQueries({ key: ["series"] });
+});
+
+on("job:failed", () => {
+  invalidateInboxQueries();
+  refetchProcessing();
 });
 
 const UIcon = resolveComponent("UIcon");
@@ -295,6 +308,24 @@ function onSelect(_e: Event, row: TableRow<InboxRow>) {
     </template>
 
     <template #body>
+      <UAlert
+        v-if="failedFiles.length > 0"
+        data-testid="inbox-failed-files-alert"
+        color="warning"
+        variant="subtle"
+        icon="i-lucide-triangle-alert"
+        title="Some inbox files failed detection"
+        class="m-4 mb-0"
+      >
+        <template #description>
+          <ul class="mt-1 space-y-1 text-sm">
+            <li v-for="item in failedFiles" :key="item.failedJobId">
+              <span class="font-medium">{{ item.filename }}</span>: {{ item.error }}
+            </li>
+          </ul>
+        </template>
+      </UAlert>
+
       <ApiError v-if="status === 'error'" message="Could not load inbox" @retry="refresh" />
 
       <UTable
@@ -330,6 +361,6 @@ function onSelect(_e: Event, row: TableRow<InboxRow>) {
   <UploadBookModal
     :open="uploadModalOpen"
     @update:open="uploadModalOpen = $event"
-    @uploaded="() => queryCache.invalidateQueries({ key: ['inbox'] })"
+    @uploaded="invalidateInboxQueries"
   />
 </template>

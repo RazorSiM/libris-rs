@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Multipart, Path as AxumPath, Query, State};
@@ -24,44 +25,94 @@ use crate::policies::book_policy::can_manage_book;
 use crate::state::AppState;
 
 const MAX_UPLOAD_FILES: usize = 50;
+const MAX_MULTIPART_FIELDS: usize = 200;
 const MAX_UPLOAD_FILE_BYTES: u64 = 100 * 1024 * 1024;
+const UPLOAD_CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 
 struct TempFileGuard {
-    path: Option<PathBuf>,
+    path: PathBuf,
+    armed: bool,
 }
 
 impl TempFileGuard {
     fn new(path: PathBuf) -> Self {
-        Self { path: Some(path) }
+        Self { path, armed: true }
     }
 
     fn path(&self) -> &Path {
-        self.path.as_deref().expect("TempFileGuard active")
+        &self.path
     }
 
     fn disarm(&mut self) {
-        self.path = None;
+        self.armed = false;
     }
 }
 
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
-        if let Some(path) = self.path.take() {
-            let _ = std::fs::remove_file(path);
+        if self.armed
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let path = std::mem::take(&mut self.path);
+            handle.spawn_blocking(move || {
+                let _ = std::fs::remove_file(path);
+            });
+        }
+    }
+}
+
+struct CancelFlagOnDrop(Option<Arc<AtomicBool>>);
+
+impl CancelFlagOnDrop {
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for CancelFlagOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
         }
     }
 }
 
 async fn create_guarded_temp_file(path: PathBuf) -> AppResult<(tokio::fs::File, TempFileGuard)> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let mut cancel_guard = CancelFlagOnDrop(Some(Arc::clone(&cancelled)));
     let (std_file, guard) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, TempFileGuard)> {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Upload temp file creation cancelled",
+            ));
+        }
         let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+        if cancelled.load(Ordering::Acquire) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Interrupted,
+                "Upload temp file creation cancelled",
+            ));
+        }
         let guard = TempFileGuard::new(path);
         Ok((file, guard))
     })
     .await
     .map_err(|e| AppError::msg(format!("Upload temp file create panicked: {e}")))??;
+    cancel_guard.disarm();
 
     Ok((tokio::fs::File::from_std(std_file), guard))
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct InboxFailedFileDto {
+    pub filename: String,
+    pub error: String,
+    pub failed_job_id: i64,
+    pub updated_at: String,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -69,6 +120,7 @@ async fn create_guarded_temp_file(path: PathBuf) -> AppResult<(tokio::fs::File, 
 pub struct InboxListResponse {
     pub data: Vec<BookDto>,
     pub pagination: PaginationDto,
+    pub failed_files: Vec<InboxFailedFileDto>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -149,11 +201,11 @@ pub async fn index(
     let offset = page.saturating_sub(1).saturating_mul(limit);
     let search = query.q.as_deref().map(str::trim).filter(|s| !s.is_empty());
 
-    let order_clause = match query.sort.as_deref() {
-        Some("oldest" | "created_asc") => "b.created_at ASC",
-        Some("title" | "title_asc") => "b.title ASC NULLS LAST, b.created_at DESC",
-        Some("title_desc") => "b.title DESC NULLS LAST, b.created_at DESC",
-        _ => "b.created_at DESC",
+    let sort = match query.sort.as_deref() {
+        Some("oldest" | "created_asc") => library_catalog::InboxSort::CreatedAsc,
+        Some("title" | "title_asc") => library_catalog::InboxSort::TitleAsc,
+        Some("title_desc") => library_catalog::InboxSort::TitleDesc,
+        _ => library_catalog::InboxSort::CreatedDesc,
     };
 
     let (data, total) = library_catalog::list_inbox(
@@ -161,15 +213,27 @@ pub async fn index(
         user.is_admin(),
         user.id,
         search,
-        order_clause,
+        sort,
         limit,
         offset,
     )
     .await?;
 
+    let failed_rows = books_repo::list_failed_inbox_files(&state.pool, user.is_admin(), user.id).await?;
+    let failed_files = failed_rows
+        .into_iter()
+        .map(|r| InboxFailedFileDto {
+            filename: r.filename,
+            error: r.error,
+            failed_job_id: r.failed_job_id,
+            updated_at: r.updated_at,
+        })
+        .collect();
+
     Ok(Json(InboxListResponse {
         data,
         pagination: PaginationDto::new(page, limit, total),
+        failed_files,
     }))
 }
 
@@ -284,9 +348,14 @@ pub async fn rescan(
     let Ok(book_uuid) = Uuid::parse_str(&id) else {
         return Err(AppError::NotFound("Book not found".into()));
     };
-    let Some((_, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
+    let Some((book, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
         return Err(AppError::NotFound("Book not found".into()));
     };
+    if book.status == "organized" {
+        return Err(AppError::BadRequest(
+            "Organized books cannot be rescanned from inbox".into(),
+        ));
+    }
     if !can_manage_book(&user, created_by) {
         return Err(AppError::Forbidden("Forbidden".into()));
     }
@@ -360,9 +429,14 @@ pub async fn cover(
     let Ok(book_uuid) = Uuid::parse_str(&id) else {
         return Err(AppError::NotFound("Book not found".into()));
     };
-    let Some((_, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
+    let Some((book, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
         return Err(AppError::NotFound("Book not found".into()));
     };
+    if book.status == "organized" {
+        return Err(AppError::BadRequest(
+            "Organized books cannot be rescanned from inbox".into(),
+        ));
+    }
     if !can_manage_book(&user, created_by) {
         return Err(AppError::Forbidden("Forbidden".into()));
     }
@@ -402,25 +476,33 @@ pub async fn upload(
     State(state): State<AppState>,
     mut multipart: Multipart,
 ) -> AppResult<Response> {
-    let inbox_dir = Path::new(&state.config.inbox_path).to_path_buf();
-    tokio::fs::create_dir_all(&inbox_dir).await?;
+    let raw_inbox_dir = Path::new(&state.config.inbox_path).to_path_buf();
+    tokio::fs::create_dir_all(&raw_inbox_dir).await?;
+    let inbox_dir = tokio::fs::canonicalize(&raw_inbox_dir).await.unwrap_or(raw_inbox_dir);
 
     let mut uploaded: Vec<UploadedFileItemDto> = Vec::new();
     let mut skipped: Vec<SkippedFileItemDto> = Vec::new();
     let mut errors: Vec<ErrorFileItemDto> = Vec::new();
     let mut total_files = 0usize;
+    let mut total_fields = 0usize;
 
-    while let Some(mut field) = multipart
-        .next_field()
+    while let Some(mut field) = tokio::time::timeout(UPLOAD_CHUNK_TIMEOUT, multipart.next_field())
         .await
+        .map_err(|_| AppError::BadRequest("Upload timed out while reading request body".into()))?
         .map_err(|e| AppError::BadRequest(format!("Invalid multipart upload: {e}")))?
     {
+        total_fields += 1;
+        if total_fields > MAX_MULTIPART_FIELDS {
+            return Err(AppError::PayloadTooLarge(format!(
+                "Maximum {MAX_MULTIPART_FIELDS} multipart fields per upload"
+            )));
+        }
         let Some(raw_name) = field.file_name().map(ToOwned::to_owned) else {
             continue;
         };
         total_files += 1;
         if total_files > MAX_UPLOAD_FILES {
-            return Err(AppError::Internal(format!(
+            return Err(AppError::PayloadTooLarge(format!(
                 "Maximum {MAX_UPLOAD_FILES} files per upload"
             )));
         }
@@ -443,9 +525,9 @@ pub async fn upload(
         let mut size = 0u64;
         let mut too_large = false;
 
-        while let Some(chunk) = field
-            .chunk()
+        while let Some(chunk) = tokio::time::timeout(UPLOAD_CHUNK_TIMEOUT, field.chunk())
             .await
+            .map_err(|_| AppError::BadRequest("Upload timed out while reading request body".into()))?
             .map_err(|e| AppError::BadRequest(format!("Upload stream error: {e}")))?
         {
             size += chunk.len() as u64;
@@ -455,16 +537,16 @@ pub async fn upload(
             }
             tmp_file.write_all(&chunk).await?;
         }
-        tmp_file.flush().await?;
-        drop(tmp_file);
-
         if too_large {
+            drop(tmp_file);
             errors.push(ErrorFileItemDto {
                 filename: client_name,
                 error: "File exceeds 100 MB limit".to_owned(),
             });
             continue;
         }
+        tmp_file.flush().await?;
+        drop(tmp_file);
 
         let tmp_check = tmp_guard.path().to_path_buf();
         let validation = tokio::task::spawn_blocking(move || -> AppResult<Option<String>> {
@@ -485,7 +567,8 @@ pub async fn upload(
             continue;
         };
 
-        let Some(reg_id) = books_repo::claim_upload_registration(&state.pool, &checksum, user.id, &client_name).await?
+        let Some(reg_id) =
+            books_repo::claim_upload_registration(&state.pool, &inbox_dir, &checksum, user.id, &client_name).await?
         else {
             skipped.push(SkippedFileItemDto {
                 filename: client_name,
@@ -501,22 +584,15 @@ pub async fn upload(
             .to_owned();
         let inbox_clone = inbox_dir.clone();
 
-        struct CancelOnDrop(Option<Arc<AtomicBool>>);
-        impl Drop for CancelOnDrop {
-            fn drop(&mut self) {
-                if let Some(flag) = self.0.take() {
-                    flag.store(true, Ordering::Release);
-                }
-            }
-        }
-
         let cancelled = Arc::new(AtomicBool::new(false));
-        let mut cancel_guard = CancelOnDrop(Some(Arc::clone(&cancelled)));
+        let mut cancel_guard = CancelFlagOnDrop(Some(Arc::clone(&cancelled)));
         let pool_cleanup = state.pool.clone();
         let rt_handle = tokio::runtime::Handle::current();
+        let checksum_fin = checksum.clone();
+        let user_id_fin = user.id;
 
         let publish_res = tokio::task::spawn_blocking(
-            move || -> AppResult<Option<(PathBuf, tokio::sync::oneshot::Receiver<()>)>> {
+            move || -> AppResult<Option<(PathBuf, tokio::sync::oneshot::Receiver<AppResult<()>>)>> {
                 if cancelled.load(Ordering::Acquire) {
                     rt_handle.spawn(async move {
                         let _ = books_repo::unregister_upload(&pool_cleanup, reg_id).await;
@@ -531,12 +607,25 @@ pub async fn upload(
                             .and_then(|s| s.to_str())
                             .unwrap_or("book.epub")
                             .to_owned();
-                        let (pub_tx, pub_rx) = tokio::sync::oneshot::channel();
+                        let dest_str = dest.to_string_lossy().to_string();
+                        let fp = std::fs::metadata(&dest)
+                            .ok()
+                            .map(|m| books_repo::fingerprint_from_metadata(&m));
+                        let (fin_tx, fin_rx) = tokio::sync::oneshot::channel();
                         rt_handle.spawn(async move {
-                            let _ = books_repo::mark_upload_published(&pool_cleanup, reg_id, &dest_fn).await;
-                            let _ = pub_tx.send(());
+                            let res = books_repo::finalize_published_upload(
+                                &pool_cleanup,
+                                reg_id,
+                                &checksum_fin,
+                                user_id_fin,
+                                &dest_fn,
+                                &dest_str,
+                                fp,
+                            )
+                            .await;
+                            let _ = fin_tx.send(res);
                         });
-                        Ok(Some((dest, pub_rx)))
+                        Ok(Some((dest, fin_rx)))
                     }
                     Err(err) => {
                         rt_handle.spawn(async move {
@@ -551,29 +640,20 @@ pub async fn upload(
         .map_err(|e| AppError::msg(format!("Upload write panicked: {e}")))??;
 
         cancel_guard.0 = None;
-        let Some((dest, pub_rx)) = publish_res else {
+        let Some((dest, fin_rx)) = publish_res else {
             continue;
         };
 
-        let _ = pub_rx.await;
+        let finalize_res = fin_rx
+            .await
+            .map_err(|e| AppError::Internal(format!("Upload finalization task failed: {e}")))?;
+        finalize_res?;
+
         let dest_filename = dest
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("book.epub")
             .to_owned();
-
-        let dest_str = dest.to_string_lossy().to_string();
-        let dedup = format!("book_detected:{dest_str}");
-        state
-            .queue
-            .enqueue(
-                "book-detected",
-                "book_detected",
-                json!({ "file_path": dest_str }),
-                Some(&dedup),
-                3,
-            )
-            .await?;
 
         uploaded.push(UploadedFileItemDto {
             filename: dest_filename,

@@ -1,7 +1,7 @@
 import type { RouteLocationRaw, Router } from "vue-router";
 import { useAuth } from "~/composables/useAuth";
 import { setSessionRecovery } from "~/lib/session-invalidation";
-import { installSessionRescope } from "~/lib/session-rescope";
+import { installSessionRescope, installSessionVerifier } from "~/lib/session-rescope";
 
 /** Reachable without a session. Everything else redirects to sign-in. */
 const PUBLIC_PATHS = new Set(["/login"]);
@@ -34,6 +34,7 @@ export function installRouterGuards(router: Router) {
   // The other half of "the server said something about your session": a
   // `session.closed` (`rescoped`) SSE event, which needs no router — only a refresh.
   installSessionRescope();
+  installSessionVerifier();
 }
 
 /**
@@ -57,7 +58,7 @@ export function installSessionRecovery(router: Router) {
     // reacting to it would clear the form the user is still typing in.
     if (!isAuthenticated.value) return;
 
-    await logout();
+    await logout({ localOnly: true });
 
     const from = router.currentRoute.value;
     // Already on /login: signing out is the whole job, and navigating again

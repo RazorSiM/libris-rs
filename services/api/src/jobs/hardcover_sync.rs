@@ -7,10 +7,10 @@ use uuid::Uuid;
 use crate::crypto::AppKeys;
 use crate::db::repos::settings as settings_repo;
 use crate::domain::hardcover::{
-    find_edition_exact, get_admin_hardcover_token, get_edition_pages, get_user_books, get_user_hardcover_token,
-    update_user_book_read, upsert_user_book, upsert_user_book_read, verify_token,
+    HardcoverClient, HardcoverUserBookRead, get_admin_hardcover_token, get_user_hardcover_token,
+    is_retryable_hardcover_error,
 };
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::queue::JobContext;
 use crate::realtime::{self, RealtimeEvent};
 
@@ -39,40 +39,124 @@ fn map_hardcover_status(status_id: i32) -> Option<&'static str> {
     }
 }
 
-async fn match_books_and_backfill_pages(pool: &PgPool, token: &str) -> AppResult<()> {
-    let unmatched = sqlx::query(
-        "SELECT id, isbn_13, isbn_10
-         FROM books
-         WHERE status = 'organized' AND hardcover_book_id IS NULL
-           AND (isbn_13 IS NOT NULL OR isbn_10 IS NOT NULL)
-         LIMIT 100",
-    )
-    .fetch_all(pool)
-    .await?;
+fn normalize_read_date(raw: Option<&str>) -> Option<&str> {
+    let s = raw?.trim();
+    if s.len() >= 10 && s.is_char_boundary(10) {
+        Some(&s[..10])
+    } else {
+        None
+    }
+}
 
-    for row in unmatched {
-        let book_id: Uuid = row.try_get("id")?;
-        let isbn_13: Option<String> = row.try_get("isbn_13")?;
-        let isbn_10: Option<String> = row.try_get("isbn_10")?;
-        if let Ok(Some(m)) = find_edition_exact(token, isbn_13.as_deref(), isbn_10.as_deref()).await {
-            let _ = sqlx::query(
-                "UPDATE books
-                 SET hardcover_book_id = $1,
-                     hardcover_edition_id = $2,
-                     page_count = COALESCE(page_count, $3),
-                     series = COALESCE(series, $4),
-                     series_index = COALESCE(series_index, $5),
-                     updated_at = now()
-                 WHERE id = $6",
-            )
-            .bind(m.book_id)
-            .bind(m.edition_id)
-            .bind(m.pages)
-            .bind(m.series)
-            .bind(m.series_index)
-            .bind(book_id)
-            .execute(pool)
-            .await;
+fn find_matching_remote_read(
+    reads: &[HardcoverUserBookRead],
+    edition_id: i32,
+    effective: &str,
+    started_at: Option<&str>,
+    finished_at: Option<&str>,
+) -> Option<i32> {
+    let local_start = normalize_read_date(started_at)?;
+    let local_finish = normalize_read_date(finished_at);
+
+    reads.iter().find_map(|r| {
+        if r.edition_id != Some(edition_id) {
+            return None;
+        }
+        if normalize_read_date(r.started_at.as_deref()) != Some(local_start) {
+            return None;
+        }
+        if effective != "finished" {
+            if r.finished_at.is_some() {
+                return None;
+            }
+        } else if r.finished_at.is_some() {
+            let remote_finish = normalize_read_date(r.finished_at.as_deref());
+            if local_finish.is_none() || remote_finish != local_finish {
+                return None;
+            }
+        }
+        Some(r.id)
+    })
+}
+
+async fn match_books_and_backfill_pages(pool: &PgPool, hc: &HardcoverClient, token: &str) -> AppResult<()> {
+    const MAX_MATCH_PAGES: usize = 5;
+    let mut last_id: Option<Uuid> = None;
+    for _ in 0..MAX_MATCH_PAGES {
+        let unmatched = sqlx::query(
+            "SELECT id, isbn_13, isbn_10
+             FROM books
+             WHERE status = 'organized' AND hardcover_book_id IS NULL
+               AND (isbn_13 IS NOT NULL OR isbn_10 IS NOT NULL)
+               AND ($1::uuid IS NULL OR id > $1)
+             ORDER BY id ASC
+             LIMIT 100",
+        )
+        .bind(last_id)
+        .fetch_all(pool)
+        .await?;
+        if unmatched.is_empty() {
+            break;
+        }
+        let batch_len = unmatched.len();
+        for row in unmatched {
+            let book_id: Uuid = row.try_get("id")?;
+            last_id = Some(book_id);
+            let isbn_13: Option<String> = row.try_get("isbn_13")?;
+            let isbn_10: Option<String> = row.try_get("isbn_10")?;
+            if let Ok(Some(m)) = hc
+                .find_edition_exact(token, isbn_13.as_deref(), isbn_10.as_deref())
+                .await
+            {
+                let res = sqlx::query(
+                    "UPDATE books
+                     SET hardcover_book_id = $1,
+                         hardcover_edition_id = $2,
+                         page_count = COALESCE(page_count, $3),
+                         series = COALESCE(series, $4),
+                         series_index = COALESCE(series_index, $5),
+                         updated_at = now()
+                     WHERE id = $6",
+                )
+                .bind(m.book_id)
+                .bind(m.edition_id)
+                .bind(m.pages)
+                .bind(&m.series)
+                .bind(m.series_index)
+                .bind(book_id)
+                .execute(pool)
+                .await;
+
+                if let Err(err) = res {
+                    let app_err = AppError::from(err);
+                    if crate::error::is_unique_violation(&app_err, Some("books_series_series_index_uniq")) {
+                        if let Err(retry_err) = sqlx::query(
+                            "UPDATE books
+                             SET hardcover_book_id = $1,
+                                 hardcover_edition_id = $2,
+                                 page_count = COALESCE(page_count, $3),
+                                 series = COALESCE(series, $4),
+                                 updated_at = now()
+                             WHERE id = $5",
+                        )
+                        .bind(m.book_id)
+                        .bind(m.edition_id)
+                        .bind(m.pages)
+                        .bind(&m.series)
+                        .bind(book_id)
+                        .execute(pool)
+                        .await
+                        {
+                            tracing::warn!(book_id = %book_id, error = %retry_err, "Hardcover match fallback update failed");
+                        }
+                    } else {
+                        tracing::warn!(book_id = %book_id, error = %app_err, "Hardcover match update failed");
+                    }
+                }
+            }
+        }
+        if batch_len < 100 {
+            break;
         }
     }
 
@@ -80,6 +164,7 @@ async fn match_books_and_backfill_pages(pool: &PgPool, token: &str) -> AppResult
         "SELECT id, hardcover_edition_id
          FROM books
          WHERE status = 'organized' AND hardcover_edition_id IS NOT NULL AND page_count IS NULL
+         ORDER BY id ASC
          LIMIT 100",
     )
     .fetch_all(pool)
@@ -88,7 +173,7 @@ async fn match_books_and_backfill_pages(pool: &PgPool, token: &str) -> AppResult
     for row in missing_pages {
         let book_id: Uuid = row.try_get("id")?;
         let edition_id: i32 = row.try_get("hardcover_edition_id")?;
-        if let Ok(Some(pages)) = get_edition_pages(token, edition_id).await {
+        if let Ok(Some(pages)) = hc.get_edition_pages(token, edition_id).await {
             let _ = sqlx::query("UPDATE books SET page_count = $1, updated_at = now() WHERE id = $2")
                 .bind(pages)
                 .bind(book_id)
@@ -106,6 +191,10 @@ impl HardcoverSyncJob {
     }
 
     pub async fn handle_with_pool(self, pool: &PgPool, keys: &AppKeys) -> AppResult<()> {
+        self.handle_with_client(pool, keys, &HardcoverClient::shared()).await
+    }
+
+    pub async fn handle_with_client(self, pool: &PgPool, keys: &AppKeys, hc: &HardcoverClient) -> AppResult<()> {
         let is_manual = self.user_id.is_some();
         let metadata_enabled = settings_repo::get_bool(pool, "hardcover.metadataEnabled", true).await?;
         let sync_enabled = settings_repo::get_bool(pool, "hardcover.syncEnabled", false).await?;
@@ -113,9 +202,9 @@ impl HardcoverSyncJob {
         if !is_manual
             && metadata_enabled
             && let Some((_, admin_token)) = get_admin_hardcover_token(pool, keys).await?
-            && verify_token(&admin_token).await.is_ok()
+            && hc.verify_token(&admin_token).await.is_ok()
         {
-            let _ = match_books_and_backfill_pages(pool, &admin_token).await;
+            let _ = match_books_and_backfill_pages(pool, hc, &admin_token).await;
         }
 
         if !is_manual && !sync_enabled {
@@ -135,58 +224,75 @@ impl HardcoverSyncJob {
             .await?
         };
 
+        let mut retryable_error: Option<String> = None;
+
         for uid in user_ids {
             let Some(token) = get_user_hardcover_token(pool, keys, uid).await? else {
                 continue;
             };
-            if let Err(err) = verify_token(&token).await {
+            if let Err(err) = hc.verify_token(&token).await {
                 tracing::warn!("Hardcover token verification failed for user {uid}: {err}");
                 realtime::publish(
                     pool,
                     &RealtimeEvent::HardcoverSyncComplete {
                         user_id: uid,
                         synced: 0,
-                        failed: 0,
+                        failed: 1,
                     },
                 )
                 .await;
+                if is_retryable_hardcover_error(&err) && retryable_error.is_none() {
+                    retryable_error = Some(err.to_string());
+                }
                 continue;
             }
 
-            if let Ok(remote_books) = get_user_books(&token).await {
-                let mut status_by_hc_id: HashMap<i32, &'static str> = HashMap::new();
-                for ub in remote_books {
-                    if let Some(mapped) = map_hardcover_status(ub.status_id) {
-                        status_by_hc_id.insert(ub.book_id, mapped);
+            let mut remote_reads_by_hc_book_id: HashMap<i32, Vec<HardcoverUserBookRead>> = HashMap::new();
+            match hc.get_user_books(&token).await {
+                Ok(remote_books) => {
+                    let mut status_by_hc_id: HashMap<i32, &'static str> = HashMap::new();
+                    for ub in remote_books {
+                        if let Some(mapped) = map_hardcover_status(ub.status_id) {
+                            status_by_hc_id.insert(ub.book_id, mapped);
+                        }
+                        if !ub.reads.is_empty() {
+                            remote_reads_by_hc_book_id.insert(ub.book_id, ub.reads);
+                        }
+                    }
+                    if !status_by_hc_id.is_empty() {
+                        let hc_ids: Vec<i32> = status_by_hc_id.keys().copied().collect();
+                        let local_rows = sqlx::query(
+                            "SELECT id, hardcover_book_id FROM books
+                             WHERE status = 'organized' AND hardcover_book_id = ANY($1)",
+                        )
+                        .bind(&hc_ids)
+                        .fetch_all(pool)
+                        .await?;
+                        for lr in local_rows {
+                            let book_id: Uuid = lr.try_get("id")?;
+                            let hc_id: i32 = lr.try_get("hardcover_book_id")?;
+                            if let Some(ext_status) = status_by_hc_id.get(&hc_id) {
+                                sqlx::query(
+                                    "INSERT INTO reading_aggregate (user_id, book_id, external_status, external_status_synced_at)
+                                     VALUES ($1, $2, $3::reading_status, now())
+                                     ON CONFLICT (user_id, book_id) DO UPDATE
+                                     SET external_status = EXCLUDED.external_status,
+                                         external_status_synced_at = now(),
+                                         updated_at = now()",
+                                )
+                                .bind(uid)
+                                .bind(book_id)
+                                .bind(*ext_status)
+                                .execute(pool)
+                                .await?;
+                            }
+                        }
                     }
                 }
-                if !status_by_hc_id.is_empty() {
-                    let hc_ids: Vec<i32> = status_by_hc_id.keys().copied().collect();
-                    let local_rows = sqlx::query(
-                        "SELECT id, hardcover_book_id FROM books
-                         WHERE status = 'organized' AND hardcover_book_id = ANY($1)",
-                    )
-                    .bind(&hc_ids)
-                    .fetch_all(pool)
-                    .await?;
-                    for lr in local_rows {
-                        let book_id: Uuid = lr.try_get("id")?;
-                        let hc_id: i32 = lr.try_get("hardcover_book_id")?;
-                        if let Some(ext_status) = status_by_hc_id.get(&hc_id) {
-                            let _ = sqlx::query(
-                                "INSERT INTO reading_aggregate (user_id, book_id, external_status, external_status_synced_at)
-                                 VALUES ($1, $2, $3::reading_status, now())
-                                 ON CONFLICT (user_id, book_id) DO UPDATE
-                                 SET external_status = EXCLUDED.external_status,
-                                     external_status_synced_at = now(),
-                                     updated_at = now()",
-                            )
-                            .bind(uid)
-                            .bind(book_id)
-                            .bind(*ext_status)
-                            .execute(pool)
-                            .await;
-                        }
+                Err(err) => {
+                    tracing::warn!("Hardcover get_user_books failed for user {uid}: {err}");
+                    if is_retryable_hardcover_error(&err) && retryable_error.is_none() {
+                        retryable_error = Some(err.to_string());
                     }
                 }
             }
@@ -228,7 +334,7 @@ impl HardcoverSyncJob {
                     m.to_owned()
                 } else if max_pct >= 0.95 {
                     "finished".to_owned()
-                } else if is_stale == Some(true) {
+                } else if max_pct > 0.0 && is_stale == Some(true) {
                     "paused".to_owned()
                 } else if max_pct > 0.0 {
                     "reading".to_owned()
@@ -262,50 +368,170 @@ impl HardcoverSyncJob {
                 let finished_at: Option<String> = row.try_get("finished_at")?;
                 let mut read_id: Option<i32> = row.try_get("hardcover_read_id")?;
 
-                match upsert_user_book(&token, hc_book_id, status_id).await {
+                match hc.upsert_user_book(&token, hc_book_id, status_id).await {
                     Ok(user_book_id) => {
                         let mut progress_synced = true;
+                        let mut book_ok = true;
                         if max_pct > 0.0
                             && let Some(ed_id) = hc_edition_id
                         {
                             let pages = match page_count {
                                 Some(p) => Some(p),
-                                None => get_edition_pages(&token, ed_id).await.ok().flatten(),
+                                None => match hc.get_edition_pages(&token, ed_id).await {
+                                    Ok(p) => p,
+                                    Err(err) => {
+                                        tracing::warn!("Hardcover get_edition_pages failed for {book_id}: {err}");
+                                        progress_synced = false;
+                                        book_ok = false;
+                                        if is_retryable_hardcover_error(&err) && retryable_error.is_none() {
+                                            retryable_error = Some(err.to_string());
+                                        }
+                                        None
+                                    }
+                                },
                             };
-                            let progress_pages = pages.map(|p| (max_pct * (p as f64)).round() as i32);
-                            let res = if let Some(rid) = read_id {
-                                update_user_book_read(
-                                    &token,
-                                    rid,
-                                    Some(ed_id),
-                                    progress_pages,
-                                    started_at.as_deref(),
-                                    finished_at.as_deref(),
-                                )
-                                .await
-                                .map(|()| rid)
-                            } else {
-                                upsert_user_book_read(
-                                    &token,
-                                    user_book_id,
-                                    Some(ed_id),
-                                    progress_pages,
-                                    started_at.as_deref(),
-                                    finished_at.as_deref(),
-                                )
-                                .await
-                            };
-                            match res {
-                                Ok(rid) => read_id = Some(rid),
-                                Err(err) => {
-                                    tracing::warn!("Hardcover read sync failed for {book_id}: {err}");
-                                    progress_synced = false;
+
+                            if book_ok && read_id.is_none() {
+                                if let Some(cached_reads) = remote_reads_by_hc_book_id.get(&hc_book_id) {
+                                    read_id = find_matching_remote_read(
+                                        cached_reads,
+                                        ed_id,
+                                        &effective,
+                                        started_at.as_deref(),
+                                        finished_at.as_deref(),
+                                    );
+                                } else {
+                                    match hc.get_user_book_reads(&token, user_book_id).await {
+                                        Ok(remote_reads) => {
+                                            read_id = find_matching_remote_read(
+                                                &remote_reads,
+                                                ed_id,
+                                                &effective,
+                                                started_at.as_deref(),
+                                                finished_at.as_deref(),
+                                            );
+                                            remote_reads_by_hc_book_id.insert(hc_book_id, remote_reads);
+                                        }
+                                        Err(err) => {
+                                            tracing::warn!("Hardcover read reconciliation failed for {book_id}: {err}");
+                                            progress_synced = false;
+                                            book_ok = false;
+                                            if is_retryable_hardcover_error(&err) && retryable_error.is_none() {
+                                                retryable_error = Some(err.to_string());
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if book_ok {
+                                let progress_pages = pages.map(|p| (max_pct * (p as f64)).round() as i32);
+                                let res = if let Some(rid) = read_id {
+                                    match hc
+                                        .update_user_book_read(
+                                            &token,
+                                            rid,
+                                            Some(ed_id),
+                                            progress_pages,
+                                            started_at.as_deref(),
+                                            finished_at.as_deref(),
+                                        )
+                                        .await
+                                    {
+                                        Ok(ack_rid) => Ok(ack_rid),
+                                        Err(err) if err.to_string().contains("did not acknowledge read id") => {
+                                            // Remote read may have been deleted; re-fetch remote reads and reconcile.
+                                            match hc.get_user_book_reads(&token, user_book_id).await {
+                                                Ok(remote_reads) => {
+                                                    let still_present = remote_reads.iter().any(|r| r.id == rid);
+                                                    remote_reads_by_hc_book_id
+                                                        .insert(hc_book_id, remote_reads.clone());
+                                                    if still_present {
+                                                        Err(err)
+                                                    } else {
+                                                        read_id = None;
+                                                        let matched = find_matching_remote_read(
+                                                            &remote_reads,
+                                                            ed_id,
+                                                            &effective,
+                                                            started_at.as_deref(),
+                                                            finished_at.as_deref(),
+                                                        );
+                                                        if let Some(new_rid) = matched {
+                                                            hc.update_user_book_read(
+                                                                &token,
+                                                                new_rid,
+                                                                Some(ed_id),
+                                                                progress_pages,
+                                                                started_at.as_deref(),
+                                                                finished_at.as_deref(),
+                                                            )
+                                                            .await
+                                                        } else {
+                                                            hc.upsert_user_book_read(
+                                                                &token,
+                                                                user_book_id,
+                                                                Some(ed_id),
+                                                                progress_pages,
+                                                                started_at.as_deref(),
+                                                                finished_at.as_deref(),
+                                                            )
+                                                            .await
+                                                        }
+                                                    }
+                                                }
+                                                Err(fetch_err) => Err(fetch_err),
+                                            }
+                                        }
+                                        Err(err) => Err(err),
+                                    }
+                                } else {
+                                    hc.upsert_user_book_read(
+                                        &token,
+                                        user_book_id,
+                                        Some(ed_id),
+                                        progress_pages,
+                                        started_at.as_deref(),
+                                        finished_at.as_deref(),
+                                    )
+                                    .await
+                                };
+                                match res {
+                                    Ok(rid) => {
+                                        read_id = Some(rid);
+                                        remote_reads_by_hc_book_id
+                                            .entry(hc_book_id)
+                                            .or_default()
+                                            .retain(|r| r.id != rid);
+                                        remote_reads_by_hc_book_id
+                                            .entry(hc_book_id)
+                                            .or_default()
+                                            .insert(
+                                                0,
+                                                HardcoverUserBookRead {
+                                                    id: rid,
+                                                    edition_id: Some(ed_id),
+                                                    started_at: started_at.clone(),
+                                                    finished_at: finished_at.clone(),
+                                                    progress_pages,
+                                                },
+                                            );
+                                    }
+                                    Err(err) => {
+                                        tracing::warn!("Hardcover read sync failed for {book_id}: {err}");
+                                        progress_synced = false;
+                                        book_ok = false;
+                                        if is_retryable_hardcover_error(&err) && retryable_error.is_none() {
+                                            retryable_error = Some(err.to_string());
+                                        }
+                                    }
                                 }
                             }
                         }
 
                         let logged_progress = if progress_synced { Some(max_pct) } else { None };
-                        let _ = sqlx::query(
+                        let logged_status = if book_ok { Some(effective.as_str()) } else { None };
+                        let db_res = sqlx::query(
                             "INSERT INTO hardcover_sync_log (
                                 book_id, user_id, hardcover_user_book_id, hardcover_read_id,
                                 last_status, last_progress, last_synced_at
@@ -314,7 +540,7 @@ impl HardcoverSyncJob {
                              ON CONFLICT (user_id, book_id) DO UPDATE
                              SET hardcover_user_book_id = EXCLUDED.hardcover_user_book_id,
                                  hardcover_read_id = COALESCE(EXCLUDED.hardcover_read_id, hardcover_sync_log.hardcover_read_id),
-                                 last_status = EXCLUDED.last_status,
+                                 last_status = COALESCE(EXCLUDED.last_status, hardcover_sync_log.last_status),
                                  last_progress = COALESCE(EXCLUDED.last_progress, hardcover_sync_log.last_progress),
                                  last_synced_at = now(),
                                  updated_at = now()",
@@ -323,15 +549,31 @@ impl HardcoverSyncJob {
                         .bind(uid)
                         .bind(user_book_id)
                         .bind(read_id)
-                        .bind(&effective)
+                        .bind(logged_status)
                         .bind(logged_progress)
                         .execute(pool)
                         .await;
-                        synced += 1;
+
+                        if let Err(err) = db_res {
+                            tracing::warn!("Hardcover sync log checkpoint failed for {book_id}: {err}");
+                            book_ok = false;
+                            if retryable_error.is_none() {
+                                retryable_error = Some(err.to_string());
+                            }
+                        }
+
+                        if book_ok {
+                            synced += 1;
+                        } else {
+                            failed += 1;
+                        }
                     }
                     Err(err) => {
                         tracing::warn!("Hardcover sync failed for book {book_id}: {err}");
                         failed += 1;
+                        if is_retryable_hardcover_error(&err) && retryable_error.is_none() {
+                            retryable_error = Some(err.to_string());
+                        }
                     }
                 }
 
@@ -356,6 +598,10 @@ impl HardcoverSyncJob {
                 },
             )
             .await;
+        }
+
+        if let Some(err_msg) = retryable_error {
+            return Err(AppError::Internal(format!("Hardcover sync incomplete: {err_msg}")));
         }
 
         Ok(())

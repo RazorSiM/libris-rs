@@ -68,7 +68,7 @@ pub async fn create_initial_admin(
 }
 
 pub async fn create_user(pool: &PgPool, name: &str, email: &str, password_hash: &str, role: &str) -> AppResult<User> {
-    let user = sqlx::query_as::<_, User>(
+    let res = sqlx::query_as::<_, User>(
         "INSERT INTO users (name, email, password, role, banned, created_at, updated_at)
          VALUES ($1, $2, $3, $4, false, now(), now())
          RETURNING *",
@@ -78,29 +78,52 @@ pub async fn create_user(pool: &PgPool, name: &str, email: &str, password_hash: 
     .bind(password_hash)
     .bind(role)
     .fetch_one(pool)
-    .await?;
-    Ok(user)
+    .await;
+    match res {
+        Ok(user) => Ok(user),
+        Err(e) => {
+            let app_err = crate::error::AppError::from(e);
+            if crate::error::is_unique_violation(&app_err, None) {
+                return Err(crate::error::AppError::Conflict("Email already in use".into()));
+            }
+            Err(app_err)
+        }
+    }
 }
 
-pub async fn update_name(pool: &PgPool, user_id: i64, name: &str) -> AppResult<User> {
+pub async fn update_name(pool: &PgPool, user_id: i64, name: &str) -> AppResult<Option<User>> {
     let user = sqlx::query_as::<_, User>("UPDATE users SET name = $2, updated_at = now() WHERE id = $1 RETURNING *")
         .bind(user_id)
         .bind(name)
-        .fetch_one(pool)
+        .fetch_optional(pool)
         .await?;
     Ok(user)
 }
 
-pub async fn update_name_and_email(pool: &PgPool, user_id: i64, name: &str, email: &str) -> AppResult<User> {
-    let user = sqlx::query_as::<_, User>(
+pub async fn update_name_and_email(
+    pool: &PgPool,
+    user_id: i64,
+    name: &str,
+    email: &str,
+) -> AppResult<Option<User>> {
+    let res = sqlx::query_as::<_, User>(
         "UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1 RETURNING *",
     )
     .bind(user_id)
     .bind(name)
     .bind(email)
-    .fetch_one(pool)
-    .await?;
-    Ok(user)
+    .fetch_optional(pool)
+    .await;
+    match res {
+        Ok(user) => Ok(user),
+        Err(e) => {
+            let app_err = crate::error::AppError::from(e);
+            if crate::error::is_unique_violation(&app_err, None) {
+                return Err(crate::error::AppError::Conflict("Email already in use".into()));
+            }
+            Err(app_err)
+        }
+    }
 }
 
 pub async fn update_password(pool: &PgPool, user_id: i64, password_hash: &str) -> AppResult<()> {
@@ -129,7 +152,7 @@ pub async fn update_password_and_clear_sessions(pool: &PgPool, user_id: i64, pas
 
 pub async fn unban_user(pool: &PgPool, user_id: i64) -> AppResult<Option<User>> {
     let user = sqlx::query_as::<_, User>(
-        "UPDATE users SET banned = false, ban_reason = NULL, updated_at = now() WHERE id = $1 RETURNING *",
+        "UPDATE users SET banned = false, ban_reason = NULL, ban_expires = NULL, updated_at = now() WHERE id = $1 RETURNING *",
     )
     .bind(user_id)
     .fetch_optional(pool)
@@ -138,9 +161,17 @@ pub async fn unban_user(pool: &PgPool, user_id: i64) -> AppResult<Option<User>> 
 }
 
 pub async fn lock_active_admins(tx: &mut Transaction<'_, Postgres>) -> AppResult<usize> {
-    let ids: Vec<i64> = sqlx::query_scalar("SELECT id FROM users WHERE role = 'admin' AND banned = false FOR UPDATE")
-        .fetch_all(&mut **tx)
-        .await?;
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM users
+         WHERE banned = false
+           AND EXISTS (
+               SELECT 1 FROM unnest(string_to_array(lower(role), ',')) AS r WHERE btrim(r) = 'admin'
+           )
+         ORDER BY id ASC
+         FOR UPDATE",
+    )
+    .fetch_all(&mut **tx)
+    .await?;
     Ok(ids.len())
 }
 

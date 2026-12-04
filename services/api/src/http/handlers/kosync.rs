@@ -116,6 +116,19 @@ pub async fn put_progress(
     State(state): State<AppState>,
     Json(body): Json<KosyncProgressBody>,
 ) -> AppResult<Json<KosyncPutResponse>> {
+    let document = body.document.trim();
+    let device = body.device.trim();
+    let progress = body.progress.trim();
+    if document.is_empty() || document.len() > 256 {
+        return Err(AppError::BadRequest("Invalid document identifier".into()));
+    }
+    if device.is_empty() || device.len() > 256 {
+        return Err(AppError::BadRequest("Invalid device name".into()));
+    }
+    if progress.is_empty() || progress.len() > 4096 {
+        return Err(AppError::BadRequest("Invalid progress payload".into()));
+    }
+
     let raw_pct = body.percentage.unwrap_or(0.0);
     if !raw_pct.is_finite() {
         return Err(AppError::BadRequest("Invalid percentage value".into()));
@@ -127,10 +140,10 @@ pub async fn put_progress(
         &state.pool,
         reading::KosyncProgressUpdate {
             user_id: user.id,
-            document: &body.document,
-            device: &body.device,
+            document,
+            device,
             device_id: body.device_id.as_deref(),
-            progress: &body.progress,
+            progress,
             percentage,
             ts,
         },
@@ -140,7 +153,7 @@ pub async fn put_progress(
     state.cache.invalidate_stats().await;
 
     Ok(Json(KosyncPutResponse {
-        document: body.document,
+        document: document.to_owned(),
         timestamp: ts,
     }))
 }

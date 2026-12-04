@@ -77,10 +77,17 @@ export function useAuth() {
     const gen = generation.value;
     const request = (async () => {
       try {
-        const { data } = await authClient.getSession();
+        const { data, error } = await authClient.getSession();
         // If who is signed in changed while we were waiting (e.g. logout on a
         // different useAuth() instance), this answer is about somebody else.
         if (gen !== generation.value) return;
+        if (error) {
+          if (!authenticated.value || error.status === 401) {
+            clearAuthState();
+          }
+          checked.value = true;
+          return;
+        }
         if (data?.user) {
           authenticated.value = true;
           admin.value = roleHasAdmin(data.user.role);
@@ -94,7 +101,9 @@ export function useAuth() {
         checked.value = true;
       } catch {
         if (gen !== generation.value) return;
-        clearAuthState();
+        if (!authenticated.value) {
+          clearAuthState();
+        }
         checked.value = true;
       } finally {
         // Only if the slot is still ours. Every replacement of it goes through
@@ -144,7 +153,7 @@ export function useAuth() {
     await check();
   }
 
-  async function logout() {
+  async function logout(options?: { localOnly?: boolean }) {
     // Locally first, then the network. Clearing before the round-trip means the
     // UI is never rendering a signed-in shell for a session the user has
     // already ended, and a failed sign-out cannot strand them in one — the
@@ -153,6 +162,7 @@ export function useAuth() {
     clearAuthState();
     checked.value = true;
     clearFrontendQueryCache();
+    if (options?.localOnly) return;
     try {
       await authClient.signOut();
     } catch {
@@ -177,6 +187,37 @@ export function useAuth() {
     await check();
   }
 
+  async function verifySession(): Promise<"valid" | "invalid" | "error"> {
+    const gen = generation.value;
+    try {
+      const { data, error } = await authClient.getSession();
+      if (gen !== generation.value) {
+        return authenticated.value ? "valid" : "invalid";
+      }
+      if (data?.user) {
+        if (storedUserId.value && storedUserId.value !== data.user.id) {
+          clearFrontendQueryCache();
+        }
+        authenticated.value = true;
+        admin.value = roleHasAdmin(data.user.role);
+        name.value = data.user.name ?? null;
+        email.value = data.user.email ?? null;
+        storedUserId.value = data.user.id;
+        sessionTag.value = data.sessionTag ?? null;
+        checked.value = true;
+        return "valid";
+      }
+      if (error) {
+        return "error";
+      }
+      // Confirmed 401/no session: keep authenticated.value intact so
+      // reportSessionInvalidated()'s recovery handler runs logout() + redirect.
+      return "invalid";
+    } catch {
+      return "error";
+    }
+  }
+
   async function setAuthenticated(value: boolean) {
     authenticated.value = value;
     checked.value = true;
@@ -193,6 +234,7 @@ export function useAuth() {
     checked,
     check,
     refresh,
+    verifySession,
     login,
     logout,
     setAuthenticated,

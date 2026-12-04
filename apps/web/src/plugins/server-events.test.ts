@@ -52,6 +52,11 @@ class MockEventSource {
     const ev = new MessageEvent(type, { data: JSON.stringify(data) });
     for (const cb of this.listeners.get(type) ?? []) cb(ev);
   }
+
+  emitError() {
+    const ev = new Event("error");
+    for (const cb of this.listeners.get("error") ?? []) cb(ev);
+  }
 }
 
 vi.stubGlobal("EventSource", MockEventSource);
@@ -69,7 +74,8 @@ vi.mock("@pinia/colada", async (importOriginal) => {
 const { setupServerEvents, serverEventsKey, SESSION_CLOSED_EVENT } = await import("./server-events");
 const { useAuthStore } = await import("~/stores/auth");
 const { setSessionRecovery } = await import("~/lib/session-invalidation");
-const { setSessionRescope } = await import("~/lib/session-rescope");
+const { setSessionRescope, setSessionVerifier } = await import("~/lib/session-rescope");
+import type { SessionCheckOutcome } from "~/lib/session-rescope";
 const { trackSessionRotation, resetSessionRotation } = await import("~/lib/session-rotation");
 
 function mount(): ServerEventsApi {
@@ -96,6 +102,7 @@ describe("setupServerEvents (SSE EventSource)", () => {
     setDisabled(false);
     setSessionRecovery(vi.fn());
     setSessionRescope(vi.fn(async () => {}));
+    setSessionVerifier(vi.fn(async (): Promise<SessionCheckOutcome> => "invalid"));
   });
 
   it("opens EventSource on /api/events when authenticated and closes on sign-out", async () => {
@@ -139,9 +146,10 @@ describe("setupServerEvents (SSE EventSource)", () => {
     ]);
   });
 
-  it("closes EventSource and invalidates session on session.closed (revoked)", async () => {
+  it("closes EventSource and invalidates session on session.closed (revoked) when cookie is invalid", async () => {
     const onInvalidated = vi.fn();
     setSessionRecovery(onInvalidated);
+    setSessionVerifier(vi.fn(async (): Promise<SessionCheckOutcome> => "invalid"));
 
     const auth = useAuthStore();
     auth.userId = "7";
@@ -153,7 +161,69 @@ describe("setupServerEvents (SSE EventSource)", () => {
     es.emitNamed(SESSION_CLOSED_EVENT, { reason: "revoked" });
 
     expect(es.closed).toBe(true);
-    expect(onInvalidated).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => {
+      expect(onInvalidated).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it("reconnects without logging out on session.closed (revoked) when current cookie is still valid", async () => {
+    const onInvalidated = vi.fn();
+    setSessionRecovery(onInvalidated);
+    setSessionVerifier(vi.fn(async (): Promise<SessionCheckOutcome> => "valid"));
+
+    const auth = useAuthStore();
+    auth.userId = "7";
+
+    mount();
+    await nextTick();
+
+    const es = instances[0]!;
+    es.emitNamed(SESSION_CLOSED_EVENT, { reason: "revoked" });
+
+    await vi.waitFor(() => {
+      expect(instances).toHaveLength(2);
+    });
+    expect(es.closed).toBe(true);
+    expect(onInvalidated).not.toHaveBeenCalled();
+  });
+
+  it("does not log out on session.closed (reauth_required) when session is valid or check errors", async () => {
+    vi.useFakeTimers();
+    try {
+      const onInvalidated = vi.fn();
+      const verifier = vi.fn(async (): Promise<SessionCheckOutcome> => "valid");
+      setSessionRecovery(onInvalidated);
+      setSessionVerifier(verifier);
+
+      const auth = useAuthStore();
+      auth.userId = "7";
+
+      mount();
+      await nextTick();
+
+      instances[0]!.emitNamed(SESSION_CLOSED_EVENT, { reason: "reauth_required" });
+      await vi.waitFor(() => {
+        expect(instances).toHaveLength(2);
+      });
+      expect(onInvalidated).not.toHaveBeenCalled();
+
+      verifier.mockResolvedValueOnce("error");
+      instances[1]!.emitNamed(SESSION_CLOSED_EVENT, { reason: "reauth_required" });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(onInvalidated).not.toHaveBeenCalled();
+
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(instances).toHaveLength(3);
+
+      verifier.mockResolvedValueOnce("invalid");
+      instances[2]!.emitNamed(SESSION_CLOSED_EVENT, { reason: "reauth_required" });
+      await vi.waitFor(() => {
+        expect(onInvalidated).toHaveBeenCalledTimes(1);
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("closes EventSource and rescopes + reconnects on session.closed (rescoped)", async () => {
@@ -178,9 +248,9 @@ describe("setupServerEvents (SSE EventSource)", () => {
 
   it("handles session rotation without logging out", async () => {
     const onInvalidated = vi.fn();
-    const onRescoped = vi.fn(async () => {});
+    const verifier = vi.fn(async () => "valid" as const);
     setSessionRecovery(onInvalidated);
-    setSessionRescope(onRescoped);
+    setSessionVerifier(verifier);
 
     const auth = useAuthStore();
     auth.userId = "7";
@@ -196,11 +266,12 @@ describe("setupServerEvents (SSE EventSource)", () => {
     instances[0]!.emitNamed(SESSION_CLOSED_EVENT, { reason: "revoked" });
     resolveWork();
     await tracked;
-    await nextTick();
-    await Promise.resolve();
+    await vi.waitFor(() => {
+      expect(instances).toHaveLength(2);
+    });
 
     expect(onInvalidated).not.toHaveBeenCalled();
-    expect(onRescoped).toHaveBeenCalledTimes(1);
+    expect(verifier).toHaveBeenCalledTimes(1);
   });
 
   it("invalidates queries on reconnect open after initial open", async () => {
@@ -217,8 +288,37 @@ describe("setupServerEvents (SSE EventSource)", () => {
     // Reconnect open event
     es.emitOpen();
     expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["library"] });
-    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["inbox"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["inbox-list"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["inbox-count"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["inbox-processing"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["inbox-detail"] });
     expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["jobs"] });
+  });
+
+  it("recovers from EventSource.CLOSED on error when session is valid and invalidates on reconnect", async () => {
+    const auth = useAuthStore();
+    auth.userId = "1";
+    const verifier = vi.fn(async (): Promise<SessionCheckOutcome> => "valid");
+    setSessionVerifier(verifier);
+
+    mount();
+    await nextTick();
+
+    const first = instances[0]!;
+    first.emitOpen();
+    expect(mockInvalidateQueries).not.toHaveBeenCalled();
+
+    first.readyState = MockEventSource.CLOSED;
+    first.emitError();
+    await new Promise((r) => setTimeout(r, 0));
+
+    expect(verifier).toHaveBeenCalledTimes(1);
+    expect(instances).toHaveLength(2);
+
+    const second = instances[1]!;
+    second.emitOpen();
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["library"] });
+    expect(mockInvalidateQueries).toHaveBeenCalledWith({ key: ["inbox-list"] });
   });
 
   it("stays disabled when __LIBRIS_DISABLE_SERVER_EVENTS__ is set", () => {

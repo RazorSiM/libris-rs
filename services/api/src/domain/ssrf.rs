@@ -1,11 +1,14 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use url::{Host, Url};
 
 use crate::error::{AppError, AppResult};
 
 const MAX_COVER_BYTES: usize = 10 * 1024 * 1024;
+const DNS_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub fn is_disallowed_ip(ip: IpAddr) -> bool {
     match ip {
@@ -42,14 +45,28 @@ fn is_disallowed_v6(ip: Ipv6Addr) -> bool {
     ip.is_loopback()
         || ip.is_unspecified()
         || ip.is_multicast()
+        // IPv4-compatible IPv6 (::/96)
+        || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+        // IPv4-translated (::ffff:0:0:0/96)
+        || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0xffff && seg[5] == 0)
+        // Discard-only (100::/64)
+        || (seg[0] == 0x0100 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0)
+        // Teredo (2001::/32)
+        || (seg[0] == 0x2001 && seg[1] == 0)
+        // 6to4 (2002::/16)
+        || seg[0] == 0x2002
         // Unique local (fc00::/7)
         || (seg[0] & 0xfe00) == 0xfc00
         // Link-local (fe80::/10)
         || (seg[0] & 0xffc0) == 0xfe80
+        // Deprecated site-local (fec0::/10)
+        || (seg[0] & 0xffc0) == 0xfec0
         // Documentation (2001:db8::/32)
         || (seg[0] == 0x2001 && seg[1] == 0x0db8)
         // NAT64 well-known prefix (64:ff9b::/96)
         || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0 && seg[3] == 0 && seg[4] == 0 && seg[5] == 0)
+        // NAT64 local-use prefix (64:ff9b:1::/48)
+        || (seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2] == 0x0001)
 }
 
 fn is_allowlisted_origin(url: &Url, allowlist: &str) -> bool {
@@ -116,43 +133,63 @@ pub fn detect_image_extension(bytes: &[u8]) -> Option<&'static str> {
     None
 }
 
+struct SsrfValidatingResolver {
+    allow_private: bool,
+}
+
+impl Resolve for SsrfValidatingResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let allow_private = self.allow_private;
+        let host = name.as_str().to_owned();
+        Box::pin(async move {
+            let addrs: Vec<SocketAddr> = tokio::time::timeout(DNS_TIMEOUT, tokio::net::lookup_host((host.as_str(), 0)))
+                .await
+                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "DNS lookup timed out"))??
+                .collect();
+            if addrs.is_empty() {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "Cover URL DNS returned no addresses",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            if !allow_private && addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
+                return Err(Box::new(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "Blocked private/loopback DNS resolution for cover URL",
+                )) as Box<dyn std::error::Error + Send + Sync>);
+            }
+            let iter: Addrs = Box::new(addrs.into_iter());
+            Ok(iter)
+        })
+    }
+}
+
+fn cover_http_client(allowlisted: bool) -> AppResult<&'static reqwest::Client> {
+    static STRICT_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static ALLOWLIST_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+    let cell = if allowlisted { &ALLOWLIST_CLIENT } else { &STRICT_CLIENT };
+    if let Some(c) = cell.get() {
+        return Ok(c);
+    }
+    let built = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(15))
+        .dns_resolver(Arc::new(SsrfValidatingResolver {
+            allow_private: allowlisted,
+        }))
+        .build()
+        .map_err(|e| AppError::msg(format!("Failed to build HTTP client: {e}")))?;
+    let _ = cell.set(built);
+    Ok(cell.get().expect("client initialized"))
+}
+
 pub async fn fetch_cover_image(raw_url: &str, allowlist: &str) -> AppResult<(Vec<u8>, &'static str)> {
     let url = validate_remote_image_url(raw_url, allowlist)?;
     let allowlisted = is_allowlisted_origin(&url, allowlist);
-    let host_str = url
-        .host_str()
-        .map(|h| h.trim_start_matches('[').trim_end_matches(']'))
-        .ok_or_else(|| AppError::msg("Cover URL missing host"))?
-        .to_owned();
-    let port = url
-        .port_or_known_default()
-        .ok_or_else(|| AppError::msg("Cover URL missing port"))?;
-
-    let resolved: Vec<SocketAddr> = match url.host() {
-        Some(Host::Ipv4(v4)) => vec![SocketAddr::new(IpAddr::V4(v4), port)],
-        Some(Host::Ipv6(v6)) => vec![SocketAddr::new(IpAddr::V6(v6), port)],
-        Some(Host::Domain(_)) => {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host_str.as_str(), port))
-                .await
-                .map_err(|e| AppError::msg(format!("DNS lookup failed: {e}")))?
-                .collect();
-            if addrs.is_empty() {
-                return Err(AppError::msg("Cover URL DNS returned no addresses"));
-            }
-            if !allowlisted && addrs.iter().any(|addr| is_disallowed_ip(addr.ip())) {
-                return Err(AppError::msg("Blocked private/loopback DNS resolution for cover URL"));
-            }
-            addrs
-        }
-        None => return Err(AppError::msg("Cover URL missing host")),
-    };
-
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .resolve_to_addrs(&host_str, &resolved)
-        .build()
-        .map_err(|e| AppError::msg(format!("Failed to build HTTP client: {e}")))?;
+    let client = cover_http_client(allowlisted)?;
 
     let mut resp = client
         .get(url.as_str())

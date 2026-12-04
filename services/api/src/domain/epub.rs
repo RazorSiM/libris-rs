@@ -126,8 +126,10 @@ fn find_opf_path<R: Read + Seek>(archive: &mut ZipArchive<R>) -> AppResult<Strin
         match reader.read_event_into(&mut buf) {
             Ok(Event::Empty(e)) | Ok(Event::Start(e)) if e.local_name().as_ref() == "rootfile" => {
                 for attr in e.attributes().flatten() {
-                    if attr.key.local_name().as_ref() == "full-path" {
-                        return Ok(attr.value.to_string());
+                    if attr.key.local_name().as_ref() == "full-path"
+                        && let Ok(val) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    {
+                        return Ok(val.into_owned());
                     }
                 }
             }
@@ -153,16 +155,27 @@ fn extract_year(raw: &str) -> Option<i32> {
 }
 
 fn clean_isbn(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .collect::<String>()
-        .to_uppercase();
-    if cleaned.len() == 10 || cleaned.len() == 13 {
-        Some(cleaned)
-    } else {
-        None
+    let mut s = raw.trim();
+    if s.len() >= 9 && s[..9].eq_ignore_ascii_case("urn:isbn:") {
+        s = s[9..].trim();
+    } else if s.len() >= 5 && s[..5].eq_ignore_ascii_case("isbn:") {
+        s = s[5..].trim();
     }
+    let cleaned: String = s
+        .chars()
+        .filter(|c| *c != '-' && !c.is_whitespace())
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if cleaned.len() == 13 && cleaned.bytes().all(|b| b.is_ascii_digit()) {
+        return Some(cleaned);
+    }
+    if cleaned.len() == 10 {
+        let bytes = cleaned.as_bytes();
+        if bytes[..9].iter().all(u8::is_ascii_digit) && (bytes[9].is_ascii_digit() || bytes[9] == b'X') {
+            return Some(cleaned);
+        }
+    }
+    None
 }
 
 fn resolve_xml_entity(raw: &str) -> Option<String> {
@@ -261,13 +274,40 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
             Ok(Event::Start(e)) => {
                 let local = e.local_name().as_ref().to_owned();
                 text_buf.clear();
-                if local == "meta" {
+                if local == "item" {
+                    let mut id = None;
+                    let mut href = None;
+                    let mut media_type = None;
+                    let mut properties = None;
+                    for attr in e.attributes().flatten() {
+                        let k = attr.key.local_name().as_ref().to_owned();
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let v = v.into_owned();
+                        match k.as_str() {
+                            "id" => id = Some(v),
+                            "href" => href = Some(v),
+                            "media-type" => media_type = Some(v),
+                            "properties" => properties = Some(v),
+                            _ => {}
+                        }
+                    }
+                    if let (Some(id), Some(href)) = (id, href) {
+                        if properties
+                            .as_deref()
+                            .is_some_and(|p| p.split_whitespace().any(|tok| tok == "cover-image"))
+                        {
+                            cover_href_from_props = Some(href.clone());
+                        }
+                        manifest.insert(id, (href, media_type.unwrap_or_default()));
+                    }
+                } else if local == "meta" {
                     let mut name_attr = None;
                     let mut content_attr = None;
                     let mut prop_attr = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let v = attr.value.to_string();
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let v = v.into_owned();
                         match k.as_str() {
                             "name" => name_attr = Some(v),
                             "content" => content_attr = Some(v),
@@ -295,7 +335,8 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
                     let mut properties = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let v = attr.value.to_string();
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let v = v.into_owned();
                         match k.as_str() {
                             "id" => id = Some(v),
                             "href" => href = Some(v),
@@ -318,7 +359,8 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
                     let mut content_attr = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let v = attr.value.to_string();
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let v = v.into_owned();
                         match k.as_str() {
                             "name" => name_attr = Some(v),
                             "content" => content_attr = Some(v),
@@ -457,10 +499,16 @@ pub fn embed_metadata(epub_path: &Path, meta: &NormalizedMetadata) -> AppResult<
 
     let updated_opf = rewrite_opf_metadata(&opf_xml, meta)?;
 
-    let tmp_path = epub_path.with_extension(format!("{}.epub.tmp", uuid::Uuid::new_v4()));
+    let tmp_path = epub_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(format!(".embed-{}.tmp", uuid::Uuid::new_v4()));
     let mut guard = TempFileGuard(Some(tmp_path.clone()));
     {
-        let out_file = File::create(&tmp_path)?;
+        let out_file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)?;
         let mut writer = ZipWriter::new(out_file);
         let stored = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         let deflated = SimpleFileOptions::default();
@@ -469,6 +517,10 @@ pub fn embed_metadata(epub_path: &Path, meta: &NormalizedMetadata) -> AppResult<
         for i in 0..archive.len() {
             let entry = archive.by_index(i)?;
             let name = entry.name()?.into_owned();
+            if entry.is_dir() {
+                writer.add_directory(&name, stored)?;
+                continue;
+            }
             if name == opf_path {
                 writer.start_file(&name, deflated)?;
                 writer.write_all(updated_opf.as_bytes())?;
@@ -493,12 +545,35 @@ pub fn embed_metadata(epub_path: &Path, meta: &NormalizedMetadata) -> AppResult<
     Ok(())
 }
 
+fn should_strip_dc_field(local: &str, meta: &NormalizedMetadata) -> bool {
+    match local {
+        "title" => meta.title.is_some(),
+        "creator" => meta.author.is_some(),
+        "publisher" => meta.publisher.is_some(),
+        "language" => meta.language.is_some(),
+        "description" => meta.description.is_some(),
+        "subject" => !meta.genres.is_empty(),
+        _ => false,
+    }
+}
+
+fn has_dc_ns(e: &BytesStart<'_>) -> bool {
+    e.attributes().flatten().any(|attr| {
+        let key = attr.key.as_ref();
+        key == "xmlns:dc"
+            && attr
+                .normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                .is_ok_and(|v| v.as_ref() == "http://purl.org/dc/elements/1.1/")
+    })
+}
+
 fn rewrite_opf_metadata(opf_xml: &str, meta: &NormalizedMetadata) -> AppResult<String> {
     let mut reader = Reader::from_str(opf_xml);
     let mut writer = Writer::new(Vec::new());
     let mut buf = Vec::new();
     let mut in_metadata = false;
     let mut skip_depth = 0usize;
+    let mut package_has_dc = false;
 
     loop {
         match reader.read_event_into(&mut buf) {
@@ -509,18 +584,23 @@ fn rewrite_opf_metadata(opf_xml: &str, meta: &NormalizedMetadata) -> AppResult<S
                     continue;
                 }
                 let local = e.local_name().as_ref().to_owned();
-                if in_metadata
-                    && matches!(
-                        local.as_str(),
-                        "title" | "creator" | "publisher" | "language" | "description" | "subject"
-                    )
-                {
+                if local == "package" && has_dc_ns(&e) {
+                    package_has_dc = true;
+                }
+                if in_metadata && should_strip_dc_field(&local, meta) {
                     skip_depth = 1;
                     buf.clear();
                     continue;
                 }
                 if local == "metadata" {
                     in_metadata = true;
+                    if !package_has_dc && !has_dc_ns(&e) {
+                        let mut elem = e.into_owned();
+                        elem.push_attribute(("xmlns:dc", "http://purl.org/dc/elements/1.1/"));
+                        writer.write_event(Event::Start(elem))?;
+                        buf.clear();
+                        continue;
+                    }
                 }
                 writer.write_event(Event::Start(e))?;
             }
@@ -530,12 +610,7 @@ fn rewrite_opf_metadata(opf_xml: &str, meta: &NormalizedMetadata) -> AppResult<S
                     continue;
                 }
                 let local = e.local_name().as_ref().to_owned();
-                if in_metadata
-                    && matches!(
-                        local.as_str(),
-                        "title" | "creator" | "publisher" | "language" | "description" | "subject"
-                    )
-                {
+                if in_metadata && should_strip_dc_field(&local, meta) {
                     buf.clear();
                     continue;
                 }

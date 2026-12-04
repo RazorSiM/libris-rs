@@ -3,15 +3,17 @@ import type { App } from "vue";
 import { storeToRefs } from "pinia";
 import { useQueryCache } from "@pinia/colada";
 import { useAuthStore } from "~/stores/auth";
+import { inboxKeys } from "~/composables/queries/inboxKeys";
 import { reportSessionInvalidated } from "~/lib/session-invalidation";
-import { reportSessionRescoped } from "~/lib/session-rescope";
+import { reportSessionRescoped, verifyCurrentSession } from "~/lib/session-rescope";
 import { isRotatingSession, sessionRotationSettled } from "~/lib/session-rotation";
 import type { ServerEvent, EventHandler, ServerEventsApi } from "~/types/server-events";
 
 export const serverEventsKey: InjectionKey<ServerEventsApi> = Symbol("libris:server-events");
 
 export const SESSION_CLOSED_EVENT = "session.closed";
-export type SessionClosedReason = "revoked" | "rescoped";
+export type SessionClosedReason = "revoked" | "rescoped" | "reauth_required";
+const RECONNECT_RETRY_MS = 2000;
 
 function createDisabledServerEventsApi(): ServerEventsApi {
   return {
@@ -54,31 +56,75 @@ function createServerEventsApi(queryCache: ReturnType<typeof useQueryCache> | nu
 
   let eventSource: EventSource | null = null;
   let hasOpenedOnce = false;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   function emit(event: ServerEvent) {
     for (const handler of listeners) handler(event);
   }
 
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function scheduleReconnect() {
+    clearReconnectTimer();
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (userId.value && !eventSource) {
+        connect();
+      }
+    }, RECONNECT_RETRY_MS);
+  }
+
   function invalidateOnReconnect() {
     if (!queryCache) return;
     void queryCache.invalidateQueries({ key: ["library"] });
-    void queryCache.invalidateQueries({ key: ["inbox"] });
+    void queryCache.invalidateQueries({ key: inboxKeys.list() });
+    void queryCache.invalidateQueries({ key: inboxKeys.count() });
+    void queryCache.invalidateQueries({ key: inboxKeys.processing() });
+    void queryCache.invalidateQueries({ key: ["inbox-detail"] });
     void queryCache.invalidateQueries({ key: ["jobs"] });
     void queryCache.invalidateQueries({ key: ["series"] });
     void queryCache.invalidateQueries({ key: ["settings", "status"] });
   }
 
-  function disconnect() {
+  function closeEventSource() {
+    clearReconnectTimer();
     if (eventSource) {
       eventSource.close();
       eventSource = null;
     }
-    hasOpenedOnce = false;
     streamStatus.value = "CLOSED";
   }
 
+  function disconnect() {
+    closeEventSource();
+    hasOpenedOnce = false;
+  }
+
+  function verifyAndRecoverConnection(waitForRotation: boolean) {
+    void (async () => {
+      if (waitForRotation && isRotatingSession()) {
+        await sessionRotationSettled();
+      }
+      const outcome = await verifyCurrentSession();
+      if (outcome === "valid") {
+        if (userId.value && !eventSource) {
+          connect();
+        }
+      } else if (outcome === "invalid") {
+        reportSessionInvalidated();
+      } else if (userId.value && !eventSource) {
+        scheduleReconnect();
+      }
+    })();
+  }
+
   function connect() {
-    disconnect();
+    closeEventSource();
     error.value = null;
     streamStatus.value = "CONNECTING";
 
@@ -99,7 +145,10 @@ function createServerEventsApi(queryCache: ReturnType<typeof useQueryCache> | nu
       if (eventSource !== es) return;
       error.value = ev;
       if (es.readyState === EventSource.CLOSED) {
+        es.close();
+        eventSource = null;
         streamStatus.value = "CLOSED";
+        verifyAndRecoverConnection(true);
       } else {
         streamStatus.value = "CONNECTING";
       }
@@ -148,29 +197,19 @@ function createServerEventsApi(queryCache: ReturnType<typeof useQueryCache> | nu
 
       if (data.reason === "rescoped") {
         void reportSessionRescoped().then(() => {
-          if (userId.value) {
+          if (userId.value && !eventSource) {
             connect();
           }
         });
         return;
       }
 
-      if (isRotatingSession()) {
-        void sessionRotationSettled().then((rotated) => {
-          if (!rotated) {
-            reportSessionInvalidated();
-            return;
-          }
-          void reportSessionRescoped().then(() => {
-            if (userId.value) {
-              connect();
-            }
-          });
-        });
+      if (data.reason === "reauth_required") {
+        verifyAndRecoverConnection(false);
         return;
       }
 
-      reportSessionInvalidated();
+      verifyAndRecoverConnection(true);
     });
   }
 

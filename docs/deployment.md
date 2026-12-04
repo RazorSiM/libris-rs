@@ -16,6 +16,8 @@ The reference [`docker-compose.example.yml`](../docker-compose.example.yml) runs
 
 > [!NOTE]
 > `docker-entrypoint.sh` automatically runs `/app/api migrate` before starting `serve` when `LIBRIS_AUTO_MIGRATE=true` (enabled on `api` only). All other services (`worker`, `watcher`, `scheduler`) set `LIBRIS_AUTO_MIGRATE=false` and wait for `api` to become healthy.
+>
+> All Libris services inherit `stop_grace_period: ${LIBRIS_STOP_GRACE_PERIOD:-35s}` so Docker waits past `SHUTDOWN_DRAIN_TIMEOUT_SECS` (`20s` default) plus post-drain job lease release (2s) and Tokio runtime shutdown (5s) before sending `SIGKILL`. If you increase `SHUTDOWN_DRAIN_TIMEOUT_SECS`, increase `LIBRIS_STOP_GRACE_PERIOD` by at least 15s as well.
 
 ## 1. Prepare Host Directories & Permissions
 

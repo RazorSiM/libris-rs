@@ -56,6 +56,8 @@ impl TestApp {
             master_key: *b"libris-test-master-key-32-bytes!",
             database_url: String::new(),
             db_max_connections: 10,
+            db_statement_timeout_secs: 30,
+            shutdown_drain_timeout_secs: 20,
             session_lifetime: Duration::from_secs(7200),
             session_cookie_secure: false,
             public_path: public_dir.to_string_lossy().into_owned(),
@@ -112,15 +114,9 @@ impl TestApp {
         self.create_user("Admin", &email, "password", "admin", false).await
     }
 
-    pub async fn session_cookie_for(&self, user: &User) -> String {
-        let sid = self
-            .state
-            .sessions
-            .create(user.id, Some("127.0.0.1"), Some("test-agent"))
-            .await
-            .expect("create test session");
+    pub fn cookie_for_sid(&self, sid: &str) -> String {
         let jar = SignedCookieJar::new(self.state.keys.cookie_key.clone());
-        let jar = jar.add(Cookie::new(SESSION_COOKIE_NAME, sid));
+        let jar = jar.add(Cookie::new(SESSION_COOKIE_NAME, sid.to_owned()));
         let resp = axum::response::IntoResponse::into_response(jar);
         resp.headers()
             .get(header::SET_COOKIE)
@@ -131,6 +127,16 @@ impl TestApp {
             .next()
             .expect("cookie pair")
             .to_owned()
+    }
+
+    pub async fn session_cookie_for(&self, user: &User) -> String {
+        let sid = self
+            .state
+            .sessions
+            .create(user.id, Some("127.0.0.1"), Some("test-agent"))
+            .await
+            .expect("create test session");
+        self.cookie_for_sid(&sid)
     }
 
     pub async fn reload_user(&self, id: i64) -> User {

@@ -15,7 +15,7 @@ fn sanitize_component(name: &str, max_bytes: usize, fallback: &str) -> String {
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim().trim_matches('.');
+    let trimmed = cleaned.trim_matches(|c: char| c.is_whitespace() || c == '.');
     let mut end = trimmed.floor_char_boundary(max_bytes.min(trimmed.len()));
     while end > 0 && !trimmed[..end].ends_with(|c: char| !c.is_whitespace() && c != '.') {
         let trimmed_slice = trimmed[..end].trim_end().trim_end_matches('.');
@@ -62,23 +62,6 @@ pub fn assert_path_within_root(root: &Path, candidate: &Path) -> AppResult<PathB
         )));
     }
     Ok(canonical_target)
-}
-
-pub fn next_available_path(dir: &Path, stem: &str, ext: &str) -> PathBuf {
-    let clean_ext = clean_extension(ext);
-    let stem_budget = MAX_FILENAME_BYTES.saturating_sub(UUID_SUFFIX_BYTES + 1 + clean_ext.len());
-    let base = sanitize_component(stem, stem_budget, "book");
-    let mut candidate = dir.join(format!("{base}.{clean_ext}"));
-    if !candidate.exists() {
-        return candidate;
-    }
-    for n in 1..10_000 {
-        candidate = dir.join(format!("{base}-{n}.{clean_ext}"));
-        if !candidate.exists() {
-            return candidate;
-        }
-    }
-    dir.join(format!("{base}-{}.{}", uuid::Uuid::new_v4(), clean_ext))
 }
 
 pub fn organized_book_dir(library_root: &Path, author: Option<&str>, title: Option<&str>, book_id: &str) -> PathBuf {

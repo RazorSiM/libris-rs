@@ -80,7 +80,8 @@ pub async fn status(
         }));
     };
 
-    let cache_key = format!("hardcover:verify:user:{}", user.id);
+    let token_fp = &crate::crypto::hash_api_key(&token)[..16];
+    let cache_key = format!("hardcover:verify:user:{}:{token_fp}", user.id);
     if let Some(cached) = state.cache.get_bytes(&cache_key).await
         && let Ok(username) = String::from_utf8(cached.to_vec())
     {
@@ -105,12 +106,21 @@ pub async fn status(
                 error: None,
             }))
         }
-        Err(err) => Ok(Json(HardcoverStatusResponse {
-            connected: false,
-            username: None,
-            last_sync_at,
-            error: Some(err.to_string()),
-        })),
+        Err(err) => {
+            tracing::warn!(user_id = user.id, error = %err, "Hardcover token verification failed");
+            let msg = err.to_string();
+            let public_err = if msg.contains("401") || msg.contains("403") || msg.to_ascii_lowercase().contains("unauthorized") {
+                "Invalid Hardcover API token".to_owned()
+            } else {
+                "Failed to verify Hardcover token".to_owned()
+            };
+            Ok(Json(HardcoverStatusResponse {
+                connected: false,
+                username: None,
+                last_sync_at,
+                error: Some(public_err),
+            }))
+        }
     }
 }
 

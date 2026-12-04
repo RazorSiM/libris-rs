@@ -32,7 +32,7 @@ pub async fn is_kosync_username_taken(pool: &PgPool, username: &str, exclude_use
 }
 
 pub async fn upsert_kosync_credential(pool: &PgPool, user_id: i64, username: &str, secret_hash: &str) -> AppResult<()> {
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO kosync_credentials (user_id, username, secret_hash)
          VALUES ($1, $2, $3)
          ON CONFLICT (user_id) DO UPDATE
@@ -44,7 +44,14 @@ pub async fn upsert_kosync_credential(pool: &PgPool, user_id: i64, username: &st
     .bind(username)
     .bind(secret_hash)
     .execute(pool)
-    .await?;
+    .await;
+    if let Err(e) = res {
+        let app_err = crate::error::AppError::from(e);
+        if crate::error::is_unique_violation(&app_err, None) {
+            return Err(crate::error::AppError::Conflict("KoSync username is already taken".into()));
+        }
+        return Err(app_err);
+    }
     Ok(())
 }
 

@@ -12,11 +12,12 @@ use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
 use crate::auth::extractors::ApiCaller;
-use crate::db::repos::library_catalog::{self, LibraryFilters};
-use crate::db::repos::{books as books_repo, reading};
+use crate::db::repos::library_catalog::{self, LibraryFilters, LibrarySort};
+use crate::db::repos::{books as books_repo, books::PatchField, reading};
 use crate::domain::languages::normalize_language;
 use crate::domain::paths::{assert_path_within_root, sanitize_filename};
-use crate::error::{AppError, AppResult};
+use crate::domain::ssrf::validate_remote_image_url;
+use crate::error::{AppError, AppResult, is_unique_violation};
 use crate::http::dto::book_dto::{ApproveBookRequest, BookDto, PaginationDto, UploaderDto};
 use crate::http::handlers::auth::OkResponse;
 use crate::http::handlers::inbox::serve_image_file;
@@ -80,21 +81,51 @@ pub struct LibraryProgressResponse {
     pub progress: Vec<ProgressEntryDto>,
 }
 
+fn deserialize_double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: serde::Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    serde::Deserialize::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateBookMetadataRequest {
     pub title: Option<String>,
-    pub author: Option<String>,
-    pub isbn_10: Option<String>,
-    pub isbn_13: Option<String>,
-    pub publisher: Option<String>,
-    pub published_year: Option<i32>,
-    pub language: Option<String>,
-    pub description: Option<String>,
-    pub cover_url: Option<String>,
-    pub page_count: Option<i32>,
-    pub series: Option<String>,
-    pub series_index: Option<f32>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub author: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub isbn_10: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub isbn_13: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub publisher: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<i32>)]
+    pub published_year: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub language: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub description: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub cover_url: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<i32>)]
+    pub page_count: Option<Option<i32>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<String>)]
+    pub series: Option<Option<String>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    #[schema(value_type = Option<f32>)]
+    pub series_index: Option<Option<f32>>,
     pub genres: Option<Vec<String>>,
     pub tags: Option<Vec<String>>,
 }
@@ -161,18 +192,20 @@ pub async fn index(
     let language_norm = query
         .language
         .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .and_then(|l| normalize_language(Some(l)).or_else(|| Some(l.to_owned())));
     let series = query.series.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let uploader = query.uploader_id.or(query.uploader);
 
-    let order_clause = match query.sort.as_deref() {
-        Some("title" | "title_asc") => "b.title ASC NULLS LAST, b.created_at DESC",
-        Some("title_desc") => "b.title DESC NULLS LAST, b.created_at DESC",
-        Some("author" | "author_asc") => "b.author ASC NULLS LAST, b.created_at DESC",
-        Some("author_desc") => "b.author DESC NULLS LAST, b.created_at DESC",
-        Some("series_asc") => "b.series ASC NULLS LAST, b.series_index ASC NULLS LAST, b.title ASC NULLS LAST",
-        Some("added_oldest" | "created_asc") => "b.created_at ASC",
-        _ => "b.created_at DESC",
+    let sort = match query.sort.as_deref() {
+        Some("title" | "title_asc") => LibrarySort::TitleAsc,
+        Some("title_desc") => LibrarySort::TitleDesc,
+        Some("author" | "author_asc") => LibrarySort::AuthorAsc,
+        Some("author_desc") => LibrarySort::AuthorDesc,
+        Some("series_asc") => LibrarySort::SeriesAsc,
+        Some("added_oldest" | "created_asc") => LibrarySort::CreatedDesc,
+        _ => LibrarySort::ApprovedDesc,
     };
 
     let (data, total) = library_catalog::list_library(
@@ -184,7 +217,7 @@ pub async fn index(
             language: language_norm.as_deref(),
             series,
             uploader,
-            order_clause,
+            sort,
             limit,
             offset,
         },
@@ -236,21 +269,43 @@ pub async fn facets(_caller: ApiCaller, State(state): State<AppState>) -> AppRes
         (status = 200, description = "Organized books batch", body = LibrarySyncResponse)
     )
 )]
+fn parse_sync_cursor(raw: &str) -> AppResult<(DateTime<Utc>, Uuid)> {
+    let trimmed = raw.trim();
+    if let Some((ts_str, id_str)) = trimmed.split_once('|') {
+        let ts = DateTime::parse_from_rfc3339(ts_str)
+            .map_err(|_| AppError::BadRequest("Invalid sync cursor".into()))?
+            .with_timezone(&Utc);
+        let id = Uuid::parse_str(id_str).map_err(|_| AppError::BadRequest("Invalid sync cursor".into()))?;
+        Ok((ts, id))
+    } else {
+        let ts = DateTime::parse_from_rfc3339(trimmed)
+            .map_err(|_| AppError::BadRequest("Invalid sync cursor".into()))?
+            .with_timezone(&Utc);
+        Ok((ts, Uuid::nil()))
+    }
+}
+
+#[utoipa::path(
+    get,
+    path = "/api/library/sync",
+    tag = "library",
+    summary = "List organized books for device sync (paginated)",
+    params(LibrarySyncQuery),
+    responses(
+        (status = 200, description = "Organized books batch", body = LibrarySyncResponse)
+    )
+)]
 pub async fn sync(
     _caller: ApiCaller,
     State(state): State<AppState>,
     Query(query): Query<LibrarySyncQuery>,
 ) -> AppResult<Json<LibrarySyncResponse>> {
     let limit = query.limit.unwrap_or(500).clamp(1, 2000);
-    let cursor = query.cursor.as_deref().and_then(|s| {
-        DateTime::parse_from_rfc3339(s)
-            .ok()
-            .map(|dt| dt.with_timezone(&Utc).to_rfc3339())
-    });
+    let cursor = query.cursor.as_deref().map(parse_sync_cursor).transpose()?;
 
-    let books = library_catalog::list_sync_batch(&state.pool, cursor.as_deref(), limit).await?;
+    let (books, last_cursor) = library_catalog::list_sync_batch(&state.pool, cursor, limit).await?;
     let next_cursor = if books.len() as i64 == limit {
-        books.last().map(|b| b.updated_at.clone())
+        last_cursor.map(|(ts, id)| format!("{}|{id}", ts.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
     } else {
         None
     };
@@ -333,38 +388,85 @@ pub async fn update(
         return Err(AppError::Forbidden("Forbidden".into()));
     }
 
-    let normalized_lang = body.language.as_deref().and_then(|l| normalize_language(Some(l)));
+    let opt_str_patch = |v: Option<Option<String>>| -> PatchField<String> {
+        match v {
+            None => PatchField::Unchanged,
+            Some(None) => PatchField::Clear,
+            Some(Some(s)) => {
+                let t = s.trim();
+                if t.is_empty() {
+                    PatchField::Clear
+                } else {
+                    PatchField::Set(t.to_owned())
+                }
+            }
+        }
+    };
+
+    let language_patch = match opt_str_patch(body.language) {
+        PatchField::Unchanged => PatchField::Unchanged,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(l) => match normalize_language(Some(&l)) {
+            Some(norm) => PatchField::Set(norm),
+            None => return Err(AppError::BadRequest(format!("Unsupported language `{l}`"))),
+        },
+    };
+    let cover_url_patch = match opt_str_patch(body.cover_url) {
+        PatchField::Unchanged => PatchField::Unchanged,
+        PatchField::Clear => PatchField::Clear,
+        PatchField::Set(u) => {
+            validate_remote_image_url(&u, &state.config.cover_fetch_allowlist)
+                .map_err(|e| AppError::BadRequest(e.to_string()))?;
+            PatchField::Set(u)
+        }
+    };
+    if let Some(Some(pc)) = body.page_count
+        && pc < 0
+    {
+        return Err(AppError::BadRequest("pageCount must be non-negative".into()));
+    }
+    if let Some(Some(si)) = body.series_index
+        && !si.is_finite()
+    {
+        return Err(AppError::BadRequest("seriesIndex must be finite".into()));
+    }
+
     let res = books_repo::update_book_metadata(
         &state.pool,
         book_uuid,
         books_repo::BookMetadataPatch {
-            title: body.title,
-            author: body.author,
-            isbn_10: body.isbn_10,
-            isbn_13: body.isbn_13,
-            publisher: body.publisher,
-            published_year: body.published_year,
-            language: normalized_lang,
-            description: body.description,
-            cover_url: body.cover_url,
-            page_count: body.page_count,
-            series: body.series,
-            series_index: body.series_index,
-            genres: body.genres,
-            tags: body.tags,
+            title: PatchField::from(body.title.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())),
+            author: opt_str_patch(body.author),
+            isbn_10: opt_str_patch(body.isbn_10),
+            isbn_13: opt_str_patch(body.isbn_13),
+            publisher: opt_str_patch(body.publisher),
+            published_year: PatchField::from(body.published_year),
+            language: language_patch,
+            description: opt_str_patch(body.description),
+            cover_url: cover_url_patch,
+            page_count: PatchField::from(body.page_count),
+            series: opt_str_patch(body.series),
+            series_index: PatchField::from(body.series_index),
+            genres: PatchField::from(body.genres),
+            tags: PatchField::from(body.tags),
         },
         false,
     )
     .await;
 
-    if let Err(err) = res {
-        let msg = err.to_string();
-        if msg.contains("23505") || msg.contains("books_series_series_index_uniq") {
-            return Err(AppError::Conflict(
-                "Another book already occupies this series index".into(),
-            ));
+    match res {
+        Ok(true) => {}
+        Ok(false) => return Err(AppError::NotFound("Book not found".into())),
+        Err(err) => {
+            if is_unique_violation(&err, Some("books_series_series_index_uniq"))
+                || is_unique_violation(&err, None)
+            {
+                return Err(AppError::Conflict(
+                    "Another book already occupies this series index".into(),
+                ));
+            }
+            return Err(err);
         }
-        return Err(err);
     }
 
     state.cache.invalidate_opds_and_stats().await;
@@ -395,6 +497,12 @@ pub async fn progress(
     let Ok(book_uuid) = Uuid::parse_str(&id) else {
         return Err(AppError::NotFound("Book not found".into()));
     };
+    let Some((book, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
+        return Err(AppError::NotFound("Book not found".into()));
+    };
+    if book.status != "organized" && !can_manage_book(&user, created_by) {
+        return Err(AppError::NotFound("Book not found".into()));
+    }
 
     let rows = reading::get_book_device_progress(&state.pool, user.id, book_uuid).await?;
     let progress = rows
@@ -553,7 +661,10 @@ pub async fn set_reading_status(
     let Ok(book_uuid) = Uuid::parse_str(&id) else {
         return Err(AppError::NotFound("Book not found".into()));
     };
-    if books_repo::fetch_book_by_id(&state.pool, book_uuid).await?.is_none() {
+    let Some((book, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
+        return Err(AppError::NotFound("Book not found".into()));
+    };
+    if book.status != "organized" && !can_manage_book(&user, created_by) {
         return Err(AppError::NotFound("Book not found".into()));
     }
 
@@ -572,7 +683,7 @@ pub async fn set_reading_status(
     )
     .await?;
 
-    state.cache.invalidate_opds_and_stats().await;
+    state.cache.invalidate_stats().await;
 
     Ok(Json(OkResponse { ok: true }))
 }
@@ -596,9 +707,15 @@ pub async fn clear_reading_status(
     let Ok(book_uuid) = Uuid::parse_str(&id) else {
         return Err(AppError::NotFound("Book not found".into()));
     };
+    let Some((book, created_by, _)) = books_repo::fetch_book_by_id(&state.pool, book_uuid).await? else {
+        return Err(AppError::NotFound("Book not found".into()));
+    };
+    if book.status != "organized" && !can_manage_book(&user, created_by) {
+        return Err(AppError::NotFound("Book not found".into()));
+    }
 
     reading::clear_manual_reading_status(&state.pool, user.id, book_uuid).await?;
-    state.cache.invalidate_opds_and_stats().await;
+    state.cache.invalidate_stats().await;
 
     Ok(Json(OkResponse { ok: true }))
 }
@@ -652,19 +769,64 @@ pub async fn cover(
     serve_image_file(&valid_path).await
 }
 
+fn encode_rfc5987_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 pub(crate) async fn stream_epub_download(path: &Path, safe_name: &str) -> AppResult<Response> {
-    let bytes = tokio::fs::read(path)
+    use tokio::io::AsyncReadExt as _;
+
+    let file = tokio::fs::File::open(path)
         .await
         .map_err(|_| AppError::NotFound("File not found".into()))?;
-    let disp = format!("attachment; filename=\"{safe_name}\"");
+    let len = file
+        .metadata()
+        .await
+        .map_err(|_| AppError::NotFound("File not found".into()))?
+        .len();
+
+    let ascii_fallback: String = safe_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii() && !matches!(c, '"' | '\\') && !c.is_control() {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let encoded_utf8 = encode_rfc5987_value(safe_name);
+    let disp = format!("attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_utf8}");
+
+    let stream = futures_util::stream::try_unfold(file, |mut f| async move {
+        let mut buf = vec![0u8; 64 * 1024];
+        let n = f.read(&mut buf).await?;
+        if n == 0 {
+            Ok::<_, std::io::Error>(None)
+        } else {
+            buf.truncate(n);
+            Ok(Some((bytes::Bytes::from(buf), f)))
+        }
+    });
+
     Ok((
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "application/epub+zip".to_owned()),
+            (header::CONTENT_LENGTH, len.to_string()),
             (header::CONTENT_DISPOSITION, disp),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_owned()),
         ],
-        bytes,
+        axum::body::Body::from_stream(stream),
     )
         .into_response())
 }

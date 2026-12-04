@@ -3634,17 +3634,48 @@
           }
         ]
       },
+      "InboxFailedFileDto": {
+        "type": "object",
+        "required": [
+          "filename",
+          "error",
+          "failedJobId",
+          "updatedAt"
+        ],
+        "properties": {
+          "error": {
+            "type": "string"
+          },
+          "failedJobId": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "filename": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          }
+        }
+      },
       "InboxListResponse": {
         "type": "object",
         "required": [
           "data",
-          "pagination"
+          "pagination",
+          "failedFiles"
         ],
         "properties": {
           "data": {
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/BookDto"
+            }
+          },
+          "failedFiles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InboxFailedFileDto"
             }
           },
           "pagination": {

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use axum::Json;
 use axum::extract::State;
 use axum::http::{StatusCode, header};
@@ -6,11 +8,16 @@ use axum::response::{IntoResponse, Response};
 use crate::http::openapi_spec;
 use crate::state::AppState;
 
+fn cached_openapi_spec() -> &'static utoipa::openapi::OpenApi {
+    static SPEC: OnceLock<utoipa::openapi::OpenApi> = OnceLock::new();
+    SPEC.get_or_init(openapi_spec)
+}
+
 pub async fn spec(State(state): State<AppState>) -> Response {
     if state.config.docs_disabled() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    Json(openapi_spec()).into_response()
+    Json(cached_openapi_spec()).into_response()
 }
 
 pub async fn scalar(State(state): State<AppState>) -> Response {
