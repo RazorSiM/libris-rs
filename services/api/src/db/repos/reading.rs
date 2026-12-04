@@ -348,8 +348,9 @@ pub async fn list_by_reading_status(
          )"
     );
 
-    let list_sql =
-        format!("{list_cte} SELECT * FROM filtered WHERE effective_status = $2 ORDER BY {order_clause} LIMIT $4 OFFSET $5");
+    let list_sql = format!(
+        "{list_cte} SELECT * FROM filtered WHERE effective_status = $2 ORDER BY {order_clause} LIMIT $4 OFFSET $5"
+    );
 
     let (total, rows) = tokio::try_join!(
         sqlx::query_scalar::<_, i64>(&count_cte)

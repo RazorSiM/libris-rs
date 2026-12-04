@@ -167,12 +167,7 @@ async fn cached_xml(
     Ok(([(header::CONTENT_TYPE, mime)], body).into_response())
 }
 
-async fn query_entries(
-    state: &AppState,
-    base: &str,
-    filter: OpdsFilter<'_>,
-    sort: OpdsSort,
-) -> AppResult<Vec<String>> {
+async fn query_entries(state: &AppState, base: &str, filter: OpdsFilter<'_>, sort: OpdsSort) -> AppResult<Vec<String>> {
     let rows = opds_repo::query_acquisition_books(&state.pool, filter, sort).await?;
     Ok(rows
         .into_iter()

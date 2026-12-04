@@ -33,10 +33,7 @@ pub async fn record_pending_file_cleanups(
     Ok(())
 }
 
-pub async fn clear_pending_file_cleanups_tx(
-    tx: &mut Transaction<'_, Postgres>,
-    paths: &[PathBuf],
-) -> AppResult<()> {
+pub async fn clear_pending_file_cleanups_tx(tx: &mut Transaction<'_, Postgres>, paths: &[PathBuf]) -> AppResult<()> {
     if paths.is_empty() {
         return Ok(());
     }
@@ -62,11 +59,7 @@ pub async fn clear_pending_file_cleanups(pool: &PgPool, paths: &[PathBuf]) {
     }
 }
 
-pub async fn reconcile_pending_file_cleanups(
-    pool: &PgPool,
-    inbox_path: &Path,
-    library_path: &Path,
-) -> AppResult<u64> {
+pub async fn reconcile_pending_file_cleanups(pool: &PgPool, inbox_path: &Path, library_path: &Path) -> AppResult<u64> {
     let rows = sqlx::query(
         "SELECT file_path, book_id, remove_empty_parent
          FROM pending_file_cleanups
@@ -251,11 +244,7 @@ fn cleanup_stale_library_dir(
     }
 }
 
-fn cleanup_inbox_dir_sync(
-    inb: &Path,
-    cutoff: SystemTime,
-    stop: Option<&std::sync::atomic::AtomicBool>,
-) -> u64 {
+fn cleanup_inbox_dir_sync(inb: &Path, cutoff: SystemTime, stop: Option<&std::sync::atomic::AtomicBool>) -> u64 {
     let mut removed = 0u64;
     if let Ok(entries) = std::fs::read_dir(inb) {
         for entry in entries.flatten() {
@@ -320,11 +309,7 @@ pub async fn cleanup_stale_inbox_temp_files(
     Ok(count)
 }
 
-pub async fn cleanup_stale_temp_files(
-    inbox_path: &Path,
-    library_path: &Path,
-    min_age: Duration,
-) -> AppResult<u64> {
+pub async fn cleanup_stale_temp_files(inbox_path: &Path, library_path: &Path, min_age: Duration) -> AppResult<u64> {
     let inb = inbox_path.to_path_buf();
     let lib = library_path.to_path_buf();
     let count = tokio::task::spawn_blocking(move || -> u64 {
@@ -545,12 +530,11 @@ impl CleanupOrphanedFilesJob {
                             .execute(&mut *tx)
                             .await?;
 
-                        let current_row = sqlx::query(
-                            "SELECT storage_path, missing_since FROM book_files WHERE id = $1 FOR UPDATE",
-                        )
-                        .bind(id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
+                        let current_row =
+                            sqlx::query("SELECT storage_path, missing_since FROM book_files WHERE id = $1 FOR UPDATE")
+                                .bind(id)
+                                .fetch_optional(&mut *tx)
+                                .await?;
 
                         if let Some(cur) = current_row {
                             let cur_path: Option<String> = cur.try_get("storage_path")?;

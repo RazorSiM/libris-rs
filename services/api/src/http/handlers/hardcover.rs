@@ -109,11 +109,12 @@ pub async fn status(
         Err(err) => {
             tracing::warn!(user_id = user.id, error = %err, "Hardcover token verification failed");
             let msg = err.to_string();
-            let public_err = if msg.contains("401") || msg.contains("403") || msg.to_ascii_lowercase().contains("unauthorized") {
-                "Invalid Hardcover API token".to_owned()
-            } else {
-                "Failed to verify Hardcover token".to_owned()
-            };
+            let public_err =
+                if msg.contains("401") || msg.contains("403") || msg.to_ascii_lowercase().contains("unauthorized") {
+                    "Invalid Hardcover API token".to_owned()
+                } else {
+                    "Failed to verify Hardcover token".to_owned()
+                };
             Ok(Json(HardcoverStatusResponse {
                 connected: false,
                 username: None,

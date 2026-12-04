@@ -58,10 +58,7 @@ pub fn resolve_client_ip(
 
     if peer_is_trusted {
         if let Some(fwd) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-            let mut valid_ips = fwd
-                .rsplit(',')
-                .map(str::trim)
-                .filter_map(|s| s.parse::<IpAddr>().ok());
+            let mut valid_ips = fwd.rsplit(',').map(str::trim).filter_map(|s| s.parse::<IpAddr>().ok());
             let mut fallback_leftmost = None;
             for ip in valid_ips.by_ref() {
                 fallback_leftmost = Some(ip);

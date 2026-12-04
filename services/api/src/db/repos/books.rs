@@ -199,11 +199,7 @@ pub struct BookMetadataPatch {
     pub tags: PatchField<Vec<String>>,
 }
 
-fn push_patch_str<'a>(
-    qb: &mut sqlx::QueryBuilder<'a, Postgres>,
-    col: &str,
-    field: PatchField<String>,
-) {
+fn push_patch_str<'a>(qb: &mut sqlx::QueryBuilder<'a, Postgres>, col: &str, field: PatchField<String>) {
     match field {
         PatchField::Unchanged => {}
         PatchField::Clear => {
@@ -215,11 +211,8 @@ fn push_patch_str<'a>(
     }
 }
 
-fn push_patch_opt<'a, T>(
-    qb: &mut sqlx::QueryBuilder<'a, Postgres>,
-    col: &str,
-    field: PatchField<T>,
-) where
+fn push_patch_opt<'a, T>(qb: &mut sqlx::QueryBuilder<'a, Postgres>, col: &str, field: PatchField<T>)
+where
     T: sqlx::Encode<'a, Postgres> + sqlx::Type<Postgres> + Send + 'a,
 {
     match field {
@@ -501,11 +494,7 @@ pub async fn claim_upload_registration(
                             .await?;
                             if enq.is_none() {
                                 attach_upload_metadata_to_pending_job_tx(
-                                    &mut tx,
-                                    &dedup,
-                                    scanned.fp,
-                                    owner_uid,
-                                    reg_id,
+                                    &mut tx, &dedup, scanned.fp, owner_uid, reg_id,
                                 )
                                 .await?;
                             }
@@ -1153,7 +1142,8 @@ pub async fn reconcile_and_expire_upload_reservations(pool: &PgPool, inbox_dir: 
                 if enq.is_none() {
                     attach_upload_metadata_to_pending_job_tx(&mut tx, &dedup, scanned.fp, owner_uid, reg_id).await?;
                 }
-                record_inbox_file_pending_tx(&mut tx, &scanned.path, scanned.fp, Some(owner_uid), enq.is_some()).await?;
+                record_inbox_file_pending_tx(&mut tx, &scanned.path, scanned.fp, Some(owner_uid), enq.is_some())
+                    .await?;
             }
             tx.commit().await?;
         } else {

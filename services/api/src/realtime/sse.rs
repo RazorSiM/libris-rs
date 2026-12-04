@@ -476,10 +476,8 @@ pub fn spawn_pg_listener_with_recheck_interval(
         let recheck_pool = pool.clone();
         let recheck_hub = hub.clone();
         let _recheck_guard = AbortOnDrop(tokio::spawn(async move {
-            let mut recheck = tokio::time::interval_at(
-                tokio::time::Instant::now() + recheck_interval,
-                recheck_interval,
-            );
+            let mut recheck =
+                tokio::time::interval_at(tokio::time::Instant::now() + recheck_interval, recheck_interval);
             recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 recheck.tick().await;
@@ -582,10 +580,7 @@ fn make_sse_stream(
     async_stream(rx, guard)
 }
 
-fn async_stream(
-    rx: SseClientRx,
-    guard: StreamGuard,
-) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
+fn async_stream(rx: SseClientRx, guard: StreamGuard) -> impl Stream<Item = Result<Event, Infallible>> + Send + 'static {
     futures_util::stream::unfold(
         (rx, Some(guard), false),
         |(mut rx_stream, guard_opt, closed)| async move {

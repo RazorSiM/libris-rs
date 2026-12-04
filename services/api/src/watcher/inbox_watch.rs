@@ -249,8 +249,7 @@ impl InboxReconciler {
                     };
                     let status: String = row.try_get("status").unwrap_or_default();
                     let failed_job_id: Option<i64> = row.try_get("failed_job_id").unwrap_or(None);
-                    let already_handled = rec_fp == fp
-                        && matches!(status.as_str(), "ingested" | "skipped")
+                    let already_handled = rec_fp == fp && matches!(status.as_str(), "ingested" | "skipped")
                         || (rec_fp == fp && status == "failed" && failed_job_id.is_some());
                     if already_handled {
                         tx.rollback().await?;

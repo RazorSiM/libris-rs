@@ -134,11 +134,7 @@ pub async fn approve(
             return PatchField::Clear;
         }
         match field.value.as_array() {
-            Some(arr) => PatchField::Set(
-                arr.iter()
-                    .filter_map(|v| v.as_str().map(ToOwned::to_owned))
-                    .collect(),
-            ),
+            Some(arr) => PatchField::Set(arr.iter().filter_map(|v| v.as_str().map(ToOwned::to_owned)).collect()),
             None => PatchField::Unchanged,
         }
     };
@@ -195,9 +191,7 @@ pub async fn approve(
         }
         Err(err) => {
             let _ = tx.rollback().await;
-            if is_unique_violation(&err, Some("books_series_series_index_uniq"))
-                || is_unique_violation(&err, None)
-            {
+            if is_unique_violation(&err, Some("books_series_series_index_uniq")) || is_unique_violation(&err, None) {
                 return Err(AppError::Conflict(
                     "Another book already occupies this series index".into(),
                 ));

@@ -446,11 +446,7 @@ async fn session_evict_others_only_evicts_target_user(pool: PgPool) {
         .await
         .unwrap();
 
-    app.state
-        .sessions
-        .destroy_others(user_a.id, &sid_a1)
-        .await
-        .unwrap();
+    app.state.sessions.destroy_others(user_a.id, &sid_a1).await.unwrap();
 
     assert!(app.state.sessions.read(&sid_a1).await.unwrap().is_some());
     assert!(app.state.sessions.read(&sid_a2).await.unwrap().is_none());

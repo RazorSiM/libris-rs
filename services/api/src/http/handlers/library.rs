@@ -458,9 +458,7 @@ pub async fn update(
         Ok(true) => {}
         Ok(false) => return Err(AppError::NotFound("Book not found".into())),
         Err(err) => {
-            if is_unique_violation(&err, Some("books_series_series_index_uniq"))
-                || is_unique_violation(&err, None)
-            {
+            if is_unique_violation(&err, Some("books_series_series_index_uniq")) || is_unique_violation(&err, None) {
                 return Err(AppError::Conflict(
                     "Another book already occupies this series index".into(),
                 ));

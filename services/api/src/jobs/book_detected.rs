@@ -80,8 +80,8 @@ impl BookDetectedJob {
                 return Ok(DetectProbe::SkipInvalid { canonical_str, fp });
             }
             let checksum = compute_sha256(&canonical)?;
-            let file_size = i64::try_from(meta.len())
-                .map_err(|_| AppError::msg("Detected EPUB size exceeds i64::MAX"))?;
+            let file_size =
+                i64::try_from(meta.len()).map_err(|_| AppError::msg("Detected EPUB size exceeds i64::MAX"))?;
             Ok(DetectProbe::Valid {
                 canonical_str,
                 checksum,

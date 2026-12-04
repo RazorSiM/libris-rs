@@ -15,10 +15,7 @@ pub async fn create_pool(cfg: &AppConfig) -> AppResult<PgPool> {
         .max_connections(cfg.db_max_connections)
         .acquire_timeout(Duration::from_secs(10));
     if cfg.db_statement_timeout_secs > 0 {
-        let timeout_ms = cfg
-            .db_statement_timeout_secs
-            .saturating_mul(1000)
-            .min(i32::MAX as u64);
+        let timeout_ms = cfg.db_statement_timeout_secs.saturating_mul(1000).min(i32::MAX as u64);
         let stmt = format!("SET statement_timeout = '{timeout_ms}ms'");
         opts = opts.after_connect(move |conn, _| {
             let stmt = stmt.clone();

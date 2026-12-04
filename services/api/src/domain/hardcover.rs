@@ -165,8 +165,8 @@ impl HardcoverClient {
             }
             body.extend_from_slice(&chunk);
         }
-        let payload: Value = serde_json::from_slice(&body)
-            .map_err(|e| AppError::msg(format!("Hardcover JSON decode error: {e}")))?;
+        let payload: Value =
+            serde_json::from_slice(&body).map_err(|e| AppError::msg(format!("Hardcover JSON decode error: {e}")))?;
         if let Some(errors) = payload.get("errors").and_then(|e| e.as_array())
             && let Some(first) = errors.first()
         {
@@ -177,7 +177,9 @@ impl HardcoverClient {
     }
 
     pub async fn verify_token(&self, token: &str) -> AppResult<HardcoverMe> {
-        let payload = self.graphql_post(token, "query { me { id username } }", json!({})).await?;
+        let payload = self
+            .graphql_post(token, "query { me { id username } }", json!({}))
+            .await?;
         let me = payload["data"]["me"]
             .as_array()
             .and_then(|a| a.first())
@@ -507,12 +509,8 @@ pub async fn find_edition_by_isbn(
         }
         let hits = search_books(token, isbn, 5).await?;
         if let Some(matched) = hits.into_iter().find(|h| {
-            h.isbn_13
-                .as_deref()
-                .is_some_and(|v| normalize_isbn_digits(v) == target)
-                || h.isbn_10
-                    .as_deref()
-                    .is_some_and(|v| normalize_isbn_digits(v) == target)
+            h.isbn_13.as_deref().is_some_and(|v| normalize_isbn_digits(v) == target)
+                || h.isbn_10.as_deref().is_some_and(|v| normalize_isbn_digits(v) == target)
         }) {
             return Ok(Some(matched));
         }

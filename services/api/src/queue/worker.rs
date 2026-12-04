@@ -66,13 +66,11 @@ impl WorkerLeaseHandle {
         let pool = self.pool.clone();
         let res = tokio::time::timeout(Duration::from_secs(2), async move {
             let mut tx = pool.begin().await?;
-            let row = sqlx::query_as::<_, JobRow>(
-                "SELECT * FROM jobs WHERE id = $1 AND lease_token = $2 FOR UPDATE",
-            )
-            .bind(job_id)
-            .bind(lease_token)
-            .fetch_optional(&mut *tx)
-            .await?;
+            let row = sqlx::query_as::<_, JobRow>("SELECT * FROM jobs WHERE id = $1 AND lease_token = $2 FOR UPDATE")
+                .bind(job_id)
+                .bind(lease_token)
+                .fetch_optional(&mut *tx)
+                .await?;
 
             let Some(job) = row else {
                 tx.rollback().await?;
@@ -408,7 +406,10 @@ impl Worker {
             res = f(job_ctx) => Some(res),
         };
         let _ = cancel_tx.send(());
-        if tokio::time::timeout(Duration::from_secs(1), &mut hb_task).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(1), &mut hb_task)
+            .await
+            .is_err()
+        {
             hb_task.abort();
             let _ = hb_task.await;
         }

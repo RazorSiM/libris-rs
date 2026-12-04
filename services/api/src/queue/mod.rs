@@ -37,7 +37,10 @@ where
     match &res {
         Ok(()) => {
             if !*shutdown_tx.borrow() {
-                tracing::warn!(service = name, "Service exited unexpectedly; signalling coordinated shutdown");
+                tracing::warn!(
+                    service = name,
+                    "Service exited unexpectedly; signalling coordinated shutdown"
+                );
                 let _ = shutdown_tx.send(true);
                 return Err(AppError::Internal(format!("Service {name} exited unexpectedly")));
             }

@@ -100,12 +100,7 @@ pub async fn update_name(pool: &PgPool, user_id: i64, name: &str) -> AppResult<O
     Ok(user)
 }
 
-pub async fn update_name_and_email(
-    pool: &PgPool,
-    user_id: i64,
-    name: &str,
-    email: &str,
-) -> AppResult<Option<User>> {
+pub async fn update_name_and_email(pool: &PgPool, user_id: i64, name: &str, email: &str) -> AppResult<Option<User>> {
     let res = sqlx::query_as::<_, User>(
         "UPDATE users SET name = $2, email = $3, updated_at = now() WHERE id = $1 RETURNING *",
     )

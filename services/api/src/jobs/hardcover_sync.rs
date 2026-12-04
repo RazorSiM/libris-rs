@@ -444,8 +444,7 @@ impl HardcoverSyncJob {
                                             match hc.get_user_book_reads(&token, user_book_id).await {
                                                 Ok(remote_reads) => {
                                                     let still_present = remote_reads.iter().any(|r| r.id == rid);
-                                                    remote_reads_by_hc_book_id
-                                                        .insert(hc_book_id, remote_reads.clone());
+                                                    remote_reads_by_hc_book_id.insert(hc_book_id, remote_reads.clone());
                                                     if still_present {
                                                         Err(err)
                                                     } else {
@@ -503,19 +502,16 @@ impl HardcoverSyncJob {
                                             .entry(hc_book_id)
                                             .or_default()
                                             .retain(|r| r.id != rid);
-                                        remote_reads_by_hc_book_id
-                                            .entry(hc_book_id)
-                                            .or_default()
-                                            .insert(
-                                                0,
-                                                HardcoverUserBookRead {
-                                                    id: rid,
-                                                    edition_id: Some(ed_id),
-                                                    started_at: started_at.clone(),
-                                                    finished_at: finished_at.clone(),
-                                                    progress_pages,
-                                                },
-                                            );
+                                        remote_reads_by_hc_book_id.entry(hc_book_id).or_default().insert(
+                                            0,
+                                            HardcoverUserBookRead {
+                                                id: rid,
+                                                edition_id: Some(ed_id),
+                                                started_at: started_at.clone(),
+                                                finished_at: finished_at.clone(),
+                                                progress_pages,
+                                            },
+                                        );
                                     }
                                     Err(err) => {
                                         tracing::warn!("Hardcover read sync failed for {book_id}: {err}");

@@ -281,7 +281,9 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
                     let mut properties = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+                            continue;
+                        };
                         let v = v.into_owned();
                         match k.as_str() {
                             "id" => id = Some(v),
@@ -306,7 +308,9 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
                     let mut prop_attr = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+                            continue;
+                        };
                         let v = v.into_owned();
                         match k.as_str() {
                             "name" => name_attr = Some(v),
@@ -335,7 +339,9 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
                     let mut properties = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+                            continue;
+                        };
                         let v = v.into_owned();
                         match k.as_str() {
                             "id" => id = Some(v),
@@ -359,7 +365,9 @@ pub fn parse_epub(path: &Path) -> AppResult<ParsedEpub> {
                     let mut content_attr = None;
                     for attr in e.attributes().flatten() {
                         let k = attr.key.local_name().as_ref().to_owned();
-                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else { continue };
+                        let Ok(v) = attr.normalized_value(quick_xml::XmlVersion::Implicit1_0) else {
+                            continue;
+                        };
                         let v = v.into_owned();
                         match k.as_str() {
                             "name" => name_attr = Some(v),

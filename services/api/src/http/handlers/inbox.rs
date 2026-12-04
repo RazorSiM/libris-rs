@@ -208,16 +208,8 @@ pub async fn index(
         _ => library_catalog::InboxSort::CreatedDesc,
     };
 
-    let (data, total) = library_catalog::list_inbox(
-        &state.pool,
-        user.is_admin(),
-        user.id,
-        search,
-        sort,
-        limit,
-        offset,
-    )
-    .await?;
+    let (data, total) =
+        library_catalog::list_inbox(&state.pool, user.is_admin(), user.id, search, sort, limit, offset).await?;
 
     let failed_rows = books_repo::list_failed_inbox_files(&state.pool, user.is_admin(), user.id).await?;
     let failed_files = failed_rows

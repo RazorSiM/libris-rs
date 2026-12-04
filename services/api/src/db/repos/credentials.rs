@@ -48,7 +48,9 @@ pub async fn upsert_kosync_credential(pool: &PgPool, user_id: i64, username: &st
     if let Err(e) = res {
         let app_err = crate::error::AppError::from(e);
         if crate::error::is_unique_violation(&app_err, None) {
-            return Err(crate::error::AppError::Conflict("KoSync username is already taken".into()));
+            return Err(crate::error::AppError::Conflict(
+                "KoSync username is already taken".into(),
+            ));
         }
         return Err(app_err);
     }

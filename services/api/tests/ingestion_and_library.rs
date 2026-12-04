@@ -726,16 +726,11 @@ async fn non_admin_upload_records_owner_before_detection_even_without_enqueue(po
     std::fs::write(&epub_path, &epub_bytes).expect("write epub");
     let checksum = compute_sha256(&epub_path).expect("sha256");
 
-    let reg_id = books_repo::claim_upload_registration(
-        &app.pool,
-        &app.inbox_dir,
-        &checksum,
-        reader.id,
-        "reader-upload.epub",
-    )
-    .await
-    .expect("claim registration")
-    .expect("registration id");
+    let reg_id =
+        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum, reader.id, "reader-upload.epub")
+            .await
+            .expect("claim registration")
+            .expect("registration id");
 
     // Duplicate upload attempt must be rejected while registration is active.
     assert!(
@@ -785,16 +780,11 @@ async fn non_admin_upload_records_owner_before_detection_even_without_enqueue(po
     let epub2_path = app.inbox_dir.join("retryable.epub");
     std::fs::write(&epub2_path, &epub2_bytes).expect("write epub2");
     let checksum2 = compute_sha256(&epub2_path).expect("sha256 2");
-    let reg2 = books_repo::claim_upload_registration(
-        &app.pool,
-        &app.inbox_dir,
-        &checksum2,
-        reader.id,
-        "retryable.epub",
-    )
-    .await
-    .expect("claim 2")
-    .expect("reg2");
+    let reg2 =
+        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum2, reader.id, "retryable.epub")
+            .await
+            .expect("claim 2")
+            .expect("reg2");
     books_repo::unregister_upload(&app.pool, reg2)
         .await
         .expect("unregister 2");
@@ -920,16 +910,11 @@ async fn maintenance_preserves_published_upload_owner_and_expires_unpublished_re
     let epub_a = app.inbox_dir.join("published-old.epub");
     std::fs::write(&epub_a, minimal_epub("Published Old", "Author")).expect("write epub A");
     let checksum_a = compute_sha256(&epub_a).expect("sha256 A");
-    let reg_a = books_repo::claim_upload_registration(
-        &app.pool,
-        &app.inbox_dir,
-        &checksum_a,
-        reader.id,
-        "published-old.epub",
-    )
-    .await
-    .expect("claim A")
-    .expect("reg_a");
+    let reg_a =
+        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum_a, reader.id, "published-old.epub")
+            .await
+            .expect("claim A")
+            .expect("reg_a");
     books_repo::mark_upload_published(&app.pool, reg_a, "published-old.epub")
         .await
         .expect("mark A published");
@@ -1033,11 +1018,10 @@ async fn upload_finalization_is_atomic_with_detection_enqueue(pool: PgPool) {
     std::fs::write(&epub_path, &epub_bytes).expect("write epub");
     let checksum = compute_sha256(&epub_path).expect("sha256");
 
-    let reg_id =
-        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum, reader.id, "atomic.epub")
-            .await
-            .expect("claim")
-            .expect("reg_id");
+    let reg_id = books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum, reader.id, "atomic.epub")
+        .await
+        .expect("claim")
+        .expect("reg_id");
     books_repo::finalize_published_upload(
         &app.pool,
         reg_id,
@@ -1077,16 +1061,11 @@ async fn reconcile_heals_unpublished_reservation_when_epub_exists_on_disk(pool: 
     std::fs::write(&epub_on_disk, minimal_epub("Disk Healed", "Author")).expect("write epub");
     let checksum = compute_sha256(&epub_on_disk).expect("sha256");
 
-    let reg_id = books_repo::claim_upload_registration(
-        &app.pool,
-        &app.inbox_dir,
-        &checksum,
-        reader.id,
-        "reader-book.epub",
-    )
-    .await
-    .expect("claim")
-    .expect("reg_id");
+    let reg_id =
+        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum, reader.id, "reader-book.epub")
+            .await
+            .expect("claim")
+            .expect("reg_id");
     sqlx::query("UPDATE upload_registry SET created_at = now() - interval '2 hours' WHERE id = $1")
         .bind(reg_id)
         .execute(&app.pool)
@@ -1094,16 +1073,14 @@ async fn reconcile_heals_unpublished_reservation_when_epub_exists_on_disk(pool: 
         .expect("backdate reg");
 
     // Another user trying to claim the same checksum must NOT delete the stale row and steal ownership.
-    let steal_attempt = books_repo::claim_upload_registration(
-        &app.pool,
-        &app.inbox_dir,
-        &checksum,
-        admin.id,
-        "stolen.epub",
-    )
-    .await
-    .expect("claim attempt");
-    assert!(steal_attempt.is_none(), "existing file on disk must block duplicate claim");
+    let steal_attempt =
+        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum, admin.id, "stolen.epub")
+            .await
+            .expect("claim attempt");
+    assert!(
+        steal_attempt.is_none(),
+        "existing file on disk must block duplicate claim"
+    );
 
     let healed_owner: i64 = sqlx::query_scalar("SELECT user_id FROM upload_registry WHERE id = $1")
         .bind(reg_id)
@@ -1116,16 +1093,11 @@ async fn reconcile_heals_unpublished_reservation_when_epub_exists_on_disk(pool: 
     let epub2_on_disk = app.inbox_dir.join("healed-by-job.epub");
     std::fs::write(&epub2_on_disk, minimal_epub("Healed By Job", "Author")).expect("write epub2");
     let checksum2 = compute_sha256(&epub2_on_disk).expect("sha256 2");
-    let reg2 = books_repo::claim_upload_registration(
-        &app.pool,
-        &app.inbox_dir,
-        &checksum2,
-        reader.id,
-        "healed-by-job.epub",
-    )
-    .await
-    .expect("claim 2")
-    .expect("reg2");
+    let reg2 =
+        books_repo::claim_upload_registration(&app.pool, &app.inbox_dir, &checksum2, reader.id, "healed-by-job.epub")
+            .await
+            .expect("claim 2")
+            .expect("reg2");
     let reg_missing = books_repo::claim_upload_registration(
         &app.pool,
         &app.inbox_dir,
@@ -1150,13 +1122,17 @@ async fn reconcile_heals_unpublished_reservation_when_epub_exists_on_disk(pool: 
         queue: app.state.queue.clone(),
         lease: None,
     };
-    CleanupStaleUploadsJob.handle(&ctx).await.expect("cleanup stale uploads");
-
-    let reg2_pub: Option<bool> = sqlx::query_scalar("SELECT published_at IS NOT NULL FROM upload_registry WHERE id = $1")
-        .bind(reg2)
-        .fetch_optional(&app.pool)
+    CleanupStaleUploadsJob
+        .handle(&ctx)
         .await
-        .unwrap();
+        .expect("cleanup stale uploads");
+
+    let reg2_pub: Option<bool> =
+        sqlx::query_scalar("SELECT published_at IS NOT NULL FROM upload_registry WHERE id = $1")
+            .bind(reg2)
+            .fetch_optional(&app.pool)
+            .await
+            .unwrap();
     assert_eq!(reg2_pub, Some(true), "file on disk must heal reservation");
 
     let missing_exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM upload_registry WHERE id = $1)")

@@ -75,7 +75,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-
     if let Commands::KeyGenerate = &cli.command {
         println!("{}", app::crypto::generate_app_key());
         return Ok(());

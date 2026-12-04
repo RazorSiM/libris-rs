@@ -1156,7 +1156,10 @@ async fn cleanup_orphaned_files_and_stale_inbox_preserve_concurrently_organized_
         .await
         .unwrap();
     assert!(live_exists, "concurrently updated book_file must NOT be deleted");
-    assert!(dead_missing, "missing book_file must be preserved and marked missing_since");
+    assert!(
+        dead_missing,
+        "missing book_file must be preserved and marked missing_since"
+    );
 
     // 2. Stale inbox cleanup race: two 31-day-old inbox books, one promoted to organized while locked.
     let stale_book = Uuid::new_v4();
@@ -1426,10 +1429,7 @@ async fn listeners_do_not_starve_small_two_connection_pool(pool: PgPool) {
     let mut worker_listener = app::db::connect_listener(&small_pool)
         .await
         .expect("connect worker listener");
-    worker_listener
-        .listen("libris_jobs")
-        .await
-        .expect("listen libris_jobs");
+    worker_listener.listen("libris_jobs").await.expect("listen libris_jobs");
 
     // Verify all 2 query-pool slots remain available for normal queries while 3 listeners are active.
     let (c1, c2) = tokio::join!(small_pool.acquire(), small_pool.acquire());
@@ -1589,7 +1589,10 @@ async fn orphan_cleanup_preserves_records_during_subdirectory_outage_and_restore
 
     // Simulate temporary subdirectory unavailability while library_dir still has other entries.
     std::fs::rename(&sub_dir, &sub_dir_offline).unwrap();
-    CleanupOrphanedFilesJob.handle(&ctx).await.expect("cleanup during outage");
+    CleanupOrphanedFilesJob
+        .handle(&ctx)
+        .await
+        .expect("cleanup during outage");
 
     let missing_since_during: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT missing_since FROM book_files WHERE id = $1")
@@ -1601,7 +1604,10 @@ async fn orphan_cleanup_preserves_records_during_subdirectory_outage_and_restore
 
     // Restore subdirectory and re-run cleanup: missing_since must clear and download must work.
     std::fs::rename(&sub_dir_offline, &sub_dir).unwrap();
-    CleanupOrphanedFilesJob.handle(&ctx).await.expect("cleanup after recovery");
+    CleanupOrphanedFilesJob
+        .handle(&ctx)
+        .await
+        .expect("cleanup after recovery");
 
     let missing_since_after: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("SELECT missing_since FROM book_files WHERE id = $1")
@@ -1609,7 +1615,10 @@ async fn orphan_cleanup_preserves_records_during_subdirectory_outage_and_restore
             .fetch_one(&app.pool)
             .await
             .unwrap();
-    assert!(missing_since_after.is_none(), "missing_since must clear when storage returns");
+    assert!(
+        missing_since_after.is_none(),
+        "missing_since must clear when storage returns"
+    );
 
     let dl = app
         .get(format!("/api/library/{book_id}/download/{file_id}"))
@@ -1761,7 +1770,10 @@ async fn hardcover_sync_reports_failures_reconciles_remote_read_id_and_reuses_cl
         }
 
         if q.contains("GetUserBooks") {
-            return (StatusCode::OK, Json(json!({ "data": { "me": [{ "user_books": [] }] } })));
+            return (
+                StatusCode::OK,
+                Json(json!({ "data": { "me": [{ "user_books": [] }] } })),
+            );
         }
 
         if q.contains("UpsertUserBook(") {
@@ -1818,7 +1830,9 @@ async fn hardcover_sync_reports_failures_reconciles_remote_read_id_and_reuses_cl
         insert_read_calls: Arc::new(AtomicUsize::new(0)),
         update_read_calls: Arc::new(AtomicUsize::new(0)),
     };
-    let router = Router::new().route("/graphql", post(mock_graphql)).with_state(mock_state.clone());
+    let router = Router::new()
+        .route("/graphql", post(mock_graphql))
+        .with_state(mock_state.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -2009,7 +2023,11 @@ async fn failed_detection_does_not_attribute_basename_or_reused_path_to_other_us
     });
     let claimed = worker.claim_next(&["book-detected".to_owned()]).await.unwrap().unwrap();
     let lease = claimed.lease_token.unwrap();
-    assert!(Worker::fail_job(&app.pool, &claimed, lease, "corrupt epub").await.unwrap());
+    assert!(
+        Worker::fail_job(&app.pool, &claimed, lease, "corrupt epub")
+            .await
+            .unwrap()
+    );
 
     // User A must NOT see the unowned failure; only admin sees it.
     let user_a_inbox = app.get("/api/inbox").acting_as(&user_a).send().await;
@@ -2103,12 +2121,11 @@ async fn watcher_flush_does_not_overwrite_completed_detection_state(pool: PgPool
     });
     assert!(worker.process_one(&["book-detected".to_owned()]).await.unwrap());
 
-    let status_after_detect: String =
-        sqlx::query_scalar("SELECT status FROM inbox_files WHERE file_path = $1")
-            .bind(&canonical_str)
-            .fetch_one(&app.pool)
-            .await
-            .unwrap();
+    let status_after_detect: String = sqlx::query_scalar("SELECT status FROM inbox_files WHERE file_path = $1")
+        .bind(&canonical_str)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
     assert_eq!(status_after_detect, "skipped");
 
     // Simulate a late watcher event for the exact same file generation.
@@ -2117,12 +2134,11 @@ async fn watcher_flush_does_not_overwrite_completed_detection_state(pool: PgPool
         .flush_ready(&app.state.queue, tokio::time::Instant::now())
         .await;
 
-    let status_after_flush: String =
-        sqlx::query_scalar("SELECT status FROM inbox_files WHERE file_path = $1")
-            .bind(&canonical_str)
-            .fetch_one(&app.pool)
-            .await
-            .unwrap();
+    let status_after_flush: String = sqlx::query_scalar("SELECT status FROM inbox_files WHERE file_path = $1")
+        .bind(&canonical_str)
+        .fetch_one(&app.pool)
+        .await
+        .unwrap();
     assert_eq!(status_after_flush, "skipped");
 
     let jobs_count: i64 = sqlx::query_scalar("SELECT count(*) FROM jobs WHERE queue = 'book-detected'")
@@ -2304,15 +2320,17 @@ async fn hardcover_sync_reread_and_unacknowledged_update_do_not_corrupt_reads_or
         .expect_err("unacknowledged update must fail");
     assert!(err.to_string().contains("acknowledge"));
 
-    let checkpoint_pct: f64 = sqlx::query_scalar(
-        "SELECT last_progress::float8 FROM hardcover_sync_log WHERE book_id = $1 AND user_id = $2",
-    )
-    .bind(book_id)
-    .bind(user.id)
-    .fetch_one(&app.pool)
-    .await
-    .unwrap();
-    assert!((checkpoint_pct - 0.2).abs() < 0.001, "must keep previous checkpoint 0.2");
+    let checkpoint_pct: f64 =
+        sqlx::query_scalar("SELECT last_progress::float8 FROM hardcover_sync_log WHERE book_id = $1 AND user_id = $2")
+            .bind(book_id)
+            .bind(user.id)
+            .fetch_one(&app.pool)
+            .await
+            .unwrap();
+    assert!(
+        (checkpoint_pct - 0.2).abs() < 0.001,
+        "must keep previous checkpoint 0.2"
+    );
 
     server.abort();
 }
@@ -2355,13 +2373,9 @@ async fn pending_file_cleanup_reconciles_unreferenced_and_preserves_referenced_f
     .await
     .unwrap();
 
-    let cleaned = app::jobs::maintenance::reconcile_pending_file_cleanups(
-        &app.pool,
-        &app.inbox_dir,
-        &app.library_dir,
-    )
-    .await
-    .unwrap();
+    let cleaned = app::jobs::maintenance::reconcile_pending_file_cleanups(&app.pool, &app.inbox_dir, &app.library_dir)
+        .await
+        .unwrap();
     assert_eq!(cleaned, 1);
     assert!(!unreferenced.exists(), "unreferenced file must be removed");
     assert!(referenced.exists(), "DB-referenced file must be preserved");
@@ -2375,13 +2389,10 @@ async fn pending_file_cleanup_reconciles_unreferenced_and_preserves_referenced_f
     // Verify stale temp file cleanup removes old .tmp files.
     let stale_upload = app.inbox_dir.join(".upload-stale.tmp");
     std::fs::write(&stale_upload, b"stale").unwrap();
-    let removed_tmp = app::jobs::maintenance::cleanup_stale_temp_files(
-        &app.inbox_dir,
-        &app.library_dir,
-        Duration::from_secs(0),
-    )
-    .await
-    .unwrap();
+    let removed_tmp =
+        app::jobs::maintenance::cleanup_stale_temp_files(&app.inbox_dir, &app.library_dir, Duration::from_secs(0))
+            .await
+            .unwrap();
     assert!(removed_tmp >= 1);
     assert!(!stale_upload.exists());
 }
