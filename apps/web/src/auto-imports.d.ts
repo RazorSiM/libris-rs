@@ -381,6 +381,7 @@ declare global {
   const useUpdateProfile: typeof import('./composables/mutations/useAccountMutations').useUpdateProfile
   const useUpdateUser: typeof import('./composables/mutations/useUserMutations').useUpdateUser
   const useUpload: typeof import('./composables/useUpload').useUpload
+  const useUploadBookCover: typeof import('./composables/mutations/useBookMutations').useUploadBookCover
   const useUrlSearchParams: typeof import('@vueuse/core').useUrlSearchParams
   const useUserMedia: typeof import('@vueuse/core').useUserMedia
   const useUsersQuery: typeof import('./composables/mutations/useUserMutations').useUsersQuery
@@ -839,6 +840,7 @@ declare module 'vue' {
     readonly useUpdateProfile: UnwrapRef<typeof import('./composables/mutations/useAccountMutations')['useUpdateProfile']>
     readonly useUpdateUser: UnwrapRef<typeof import('./composables/mutations/useUserMutations')['useUpdateUser']>
     readonly useUpload: UnwrapRef<typeof import('./composables/useUpload')['useUpload']>
+    readonly useUploadBookCover: UnwrapRef<typeof import('./composables/mutations/useBookMutations')['useUploadBookCover']>
     readonly useUrlSearchParams: UnwrapRef<typeof import('@vueuse/core')['useUrlSearchParams']>
     readonly useUserMedia: UnwrapRef<typeof import('@vueuse/core')['useUserMedia']>
     readonly useUsersQuery: UnwrapRef<typeof import('./composables/mutations/useUserMutations')['useUsersQuery']>

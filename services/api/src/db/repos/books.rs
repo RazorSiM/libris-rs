@@ -63,6 +63,33 @@ pub async fn fetch_book_cover_path(pool: &PgPool, book_uuid: Uuid) -> AppResult<
     Ok(cover.flatten())
 }
 
+pub async fn replace_cover(pool: &PgPool, book_id: Uuid, path: &str) -> AppResult<bool> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(book_id.to_string())
+        .execute(&mut *tx)
+        .await?;
+    let replaced = sqlx::query_scalar(
+        "WITH previous AS (
+            SELECT cover_path FROM books WHERE id = $1 FOR UPDATE
+         ), updated AS (
+            UPDATE books SET cover_path = $2, cover_url = NULL, updated_at = clock_timestamp()
+            FROM previous WHERE id = $1 RETURNING id, previous.cover_path AS old_cover_path
+         ), cleanup AS (
+            INSERT INTO pending_file_cleanups (file_path, book_id, remove_empty_parent)
+            SELECT old_cover_path, id, false FROM updated WHERE old_cover_path IS NOT NULL
+            ON CONFLICT (file_path) DO NOTHING
+         )
+         SELECT EXISTS (SELECT 1 FROM updated)",
+    )
+    .bind(book_id)
+    .bind(path)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(replaced)
+}
+
 pub async fn fetch_book_files(pool: &PgPool, book_uuid: Uuid) -> AppResult<Vec<BookFileDto>> {
     let rows = sqlx::query(
         "SELECT id, book_id, format, original_name, file_size, checksum, content_hash,

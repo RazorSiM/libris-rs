@@ -58,5 +58,54 @@ async fn kosync_auth_progress_and_stats_work(pool: PgPool) {
             "percentage": 0.42
         }));
 
+    app.put("/kosync/syncs/progress")
+        .header("x-auth-user", "koreader_user")
+        .header("x-auth-key", &wire_key)
+        .json(json!({
+            "document": "doc-hash-1",
+            "progress": "/body/p[1]/text()[1].0",
+            "device": "pocketbook",
+            "percentage": 0.30
+        }))
+        .send()
+        .await
+        .assert_ok();
+
+    // Make the older push explicit so the regression test is independent of timestamp resolution.
+    sqlx::query("UPDATE reading_progress SET timestamp = 1 WHERE document = $1 AND device = $2")
+        .bind("doc-hash-1")
+        .bind("kobo")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    app.get("/kosync/syncs/progress/doc-hash-1")
+        .header("x-auth-user", "koreader_user")
+        .header("x-auth-key", &wire_key)
+        .send()
+        .await
+        .assert_ok()
+        .assert_json(json!({
+            "document": "doc-hash-1",
+            "device": "kobo",
+            "progress": "/body/p[1]",
+            "percentage": 0.42
+        }));
+
+    sqlx::query("UPDATE reading_progress SET percentage = 0.42 WHERE document = $1 AND device = $2")
+        .bind("doc-hash-1")
+        .bind("pocketbook")
+        .execute(&app.pool)
+        .await
+        .unwrap();
+
+    app.get("/kosync/syncs/progress/doc-hash-1")
+        .header("x-auth-user", "koreader_user")
+        .header("x-auth-key", &wire_key)
+        .send()
+        .await
+        .assert_ok()
+        .assert_json(json!({ "device": "pocketbook", "percentage": 0.42 }));
+
     app.get("/api/stats").acting_as(&user).send().await.assert_ok();
 }

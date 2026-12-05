@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use axum::Json;
-use axum::extract::{Path as AxumPath, Query, State};
+use axum::extract::{Multipart, Path as AxumPath, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use bytes::Bytes;
@@ -16,13 +16,24 @@ use crate::db::repos::library_catalog::{self, LibraryFilters, LibrarySort};
 use crate::db::repos::{books as books_repo, books::PatchField, reading};
 use crate::domain::languages::normalize_language;
 use crate::domain::paths::{assert_path_within_root, sanitize_filename};
-use crate::domain::ssrf::validate_remote_image_url;
+use crate::domain::ssrf::{detect_image_extension, validate_remote_image_url};
 use crate::error::{AppError, AppResult, is_unique_violation};
 use crate::http::dto::book_dto::{ApproveBookRequest, BookDto, PaginationDto, UploaderDto};
 use crate::http::handlers::auth::OkResponse;
 use crate::http::handlers::inbox::serve_image_file;
+use crate::jobs::maintenance::record_pending_file_cleanups;
 use crate::policies::book_policy::can_manage_book;
 use crate::state::AppState;
+
+const MAX_COVER_BYTES: usize = 5 * 1024 * 1024;
+pub(crate) const COVER_BODY_LIMIT: usize = MAX_COVER_BYTES + 64 * 1024;
+
+#[derive(ToSchema)]
+#[allow(dead_code)]
+struct UploadCoverRequest {
+    #[schema(value_type = String, format = Binary)]
+    file: Vec<u8>,
+}
 
 #[derive(Debug, Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
@@ -764,7 +775,101 @@ pub async fn cover(
         return Err(AppError::NotFound("Cover not found".into()));
     };
 
-    serve_image_file(&valid_path).await
+    let mut response = serve_image_file(&valid_path).await?;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-cache"),
+    );
+    Ok(response)
+}
+
+#[utoipa::path(
+    put,
+    path = "/api/library/{id}/cover",
+    tag = "library",
+    summary = "Upload or replace a book cover",
+    params(("id" = String, Path, description = "Book UUID")),
+    request_body(content = UploadCoverRequest, content_type = "multipart/form-data"),
+    responses(
+        (status = 200, description = "Cover saved", body = OkResponse),
+        (status = 400, description = "Invalid image or upload"),
+        (status = 403, description = "Forbidden"),
+        (status = 404, description = "Book not found"),
+        (status = 413, description = "Cover exceeds 5 MiB")
+    )
+)]
+pub async fn upload_cover(
+    ApiCaller(user): ApiCaller,
+    State(state): State<AppState>,
+    AxumPath(book_id): AxumPath<Uuid>,
+    mut multipart: Multipart,
+) -> AppResult<Json<OkResponse>> {
+    let Some((_, owner, _)) = books_repo::fetch_book_by_id(&state.pool, book_id).await? else {
+        return Err(AppError::NotFound("Book not found".into()));
+    };
+    if !can_manage_book(&user, owner) {
+        return Err(AppError::Forbidden("Forbidden".into()));
+    }
+
+    let multipart_error = |err: axum::extract::multipart::MultipartError| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            AppError::PayloadTooLarge("Cover must be at most 5 MiB".into())
+        } else {
+            AppError::BadRequest("Invalid cover upload".into())
+        }
+    };
+    let field = multipart
+        .next_field()
+        .await
+        .map_err(multipart_error)?
+        .filter(|field| field.name() == Some("file"))
+        .ok_or_else(|| AppError::BadRequest("Choose a cover image".into()))?;
+    let bytes = field.bytes().await.map_err(multipart_error)?;
+    if bytes.len() > MAX_COVER_BYTES {
+        return Err(AppError::PayloadTooLarge("Cover must be at most 5 MiB".into()));
+    }
+    if multipart.next_field().await.map_err(multipart_error)?.is_some() {
+        return Err(AppError::BadRequest("Upload one cover image at a time".into()));
+    }
+    let ext = detect_image_extension(&bytes)
+        .ok_or_else(|| AppError::BadRequest("Choose a JPEG, PNG, WebP, or GIF cover image".into()))?;
+
+    // Finish publishing or recording cleanup even when the uploader disconnects.
+    tokio::spawn(async move {
+        let library_root = state.config.library_path.clone();
+        let path = tokio::task::spawn_blocking(move || -> AppResult<_> {
+            use std::io::Write as _;
+
+            let library_root = Path::new(&library_root);
+            let dir = library_root.join(".covers");
+            std::fs::create_dir_all(&dir)?;
+            let dir = assert_path_within_root(library_root, &dir)?;
+            let path = dir.join(format!("{book_id}-{}.{ext}", Uuid::new_v4()));
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+            if let Err(err) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+                let _ = std::fs::remove_file(&path);
+                return Err(err.into());
+            }
+            Ok(path)
+        })
+        .await
+        .map_err(|err| AppError::msg(format!("Cover write task failed: {err}")))??;
+
+        let result = books_repo::replace_cover(&state.pool, book_id, &path.to_string_lossy()).await;
+        if !matches!(result, Ok(true)) {
+            // The reaper checks database references before removing a file after an uncertain commit.
+            if let Err(err) = record_pending_file_cleanups(&state.pool, Some(book_id), &[path], false).await {
+                tracing::warn!(%book_id, error = %err, "Could not schedule cover cleanup");
+            }
+            result?;
+            return Err(AppError::NotFound("Book not found".into()));
+        }
+
+        state.cache.invalidate_opds_and_stats().await;
+        Ok(Json(OkResponse { ok: true }))
+    })
+    .await
+    .map_err(|err| AppError::msg(format!("Cover upload task failed: {err}")))?
 }
 
 fn encode_rfc5987_value(s: &str) -> String {

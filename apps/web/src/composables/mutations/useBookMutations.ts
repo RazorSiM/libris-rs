@@ -9,6 +9,7 @@ import {
   rescan,
   setReadingStatus,
   update2,
+  uploadCover,
 } from "@libris/api-client";
 import { ensureApiClientConfigured, unwrapApiResult } from "~/composables/useApiClient";
 import type { ApproveBookBody, ReadingStatusOverrideBody } from "~/types/book";
@@ -88,6 +89,21 @@ export function useEditBook() {
     onSettled: (_data, _error, vars) =>
       Promise.all([
         queryCache.invalidateQueries({ key: ["library", vars.id] }),
+        queryCache.invalidateQueries({ key: ["library"] }),
+        queryCache.invalidateQueries({ key: ["series"] }),
+      ]),
+  });
+}
+
+export function useUploadBookCover() {
+  ensureApiClientConfigured();
+  const queryCache = useQueryCache();
+
+  return useMutation({
+    mutation: async ({ id, file }: { id: string; file: File }) =>
+      unwrapApiResult(await uploadCover({ path: { id }, body: { file } })),
+    onSuccess: () =>
+      Promise.all([
         queryCache.invalidateQueries({ key: ["library"] }),
         queryCache.invalidateQueries({ key: ["series"] }),
       ]),

@@ -182,6 +182,9 @@ fn build_openapi_router(state: &AppState, registry: &mut RateLimiterRegistry) ->
     let upload_router = OpenApiRouter::new()
         .routes(routes!(inbox::upload))
         .layer(DefaultBodyLimit::max(UPLOAD_BODY_LIMIT));
+    let cover_upload_router = OpenApiRouter::new()
+        .routes(routes!(library::upload_cover))
+        .layer(DefaultBodyLimit::max(library::COVER_BODY_LIMIT));
 
     base_openapi_router()
         .merge(setup_post_router)
@@ -189,6 +192,7 @@ fn build_openapi_router(state: &AppState, registry: &mut RateLimiterRegistry) ->
         .merge(change_pw_router)
         .merge(app_pw_post_router)
         .merge(upload_router)
+        .merge(cover_upload_router)
 }
 
 pub fn openapi_spec() -> utoipa::openapi::OpenApi {
@@ -198,6 +202,7 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
         .routes(routes!(auth::change_password))
         .routes(routes!(app_passwords::store))
         .routes(routes!(inbox::upload))
+        .routes(routes!(library::upload_cover))
         .split_for_parts();
     spec
 }

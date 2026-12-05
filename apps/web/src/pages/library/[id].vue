@@ -55,10 +55,7 @@ const {
   refresh: refreshProgress,
 } = useBookProgressQuery(id);
 
-const coverSrc = computed(() => {
-  if (!book.value) return null;
-  return book.value.coverPath ? `/api/library/${id.value}/cover` : null;
-});
+const coverSrc = computed(() => book.value?.coverPath ?? null);
 
 const showDeleteConfirm = ref(false);
 const showEditModal = ref(false);

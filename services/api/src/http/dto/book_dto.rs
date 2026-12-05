@@ -92,7 +92,11 @@ impl BookDto {
             label,
         });
         let raw_cover: Option<String> = row.try_get("cover_path")?;
-        let cover_path = public_cover_url(&id, &status, raw_cover.is_some());
+        let cover_path = raw_cover.as_deref().and_then(|path| {
+            use md5::{Digest as _, Md5};
+
+            public_cover_url(&id, &status, true).map(|url| format!("{url}?v={:x}", Md5::digest(path.as_bytes())))
+        });
 
         Ok(Self {
             id,

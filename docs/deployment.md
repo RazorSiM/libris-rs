@@ -152,6 +152,8 @@ Attach Traefik labels to `api` only:
    - Sync server URL: `https://books.example.com/kosync`
    - Username / password: your Libris KoSync credentials.
 
+When KOReader pulls progress, Libris chooses the furthest position among the devices' current saved positions. If positions are equal, it uses the most recent push.
+
 ### Hardcover Sync
 
 1. In Libris **Settings → Credentials**, save your Hardcover API token.

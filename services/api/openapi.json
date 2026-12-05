@@ -1968,6 +1968,58 @@
             "description": "Not found"
           }
         }
+      },
+      "put": {
+        "tags": [
+          "library"
+        ],
+        "summary": "Upload or replace a book cover",
+        "operationId": "upload_cover",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "description": "Book UUID",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/UploadCoverRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Cover saved",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/OkResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid image or upload"
+          },
+          "403": {
+            "description": "Forbidden"
+          },
+          "404": {
+            "description": "Book not found"
+          },
+          "413": {
+            "description": "Cover exceeds 5 MiB"
+          }
+        }
       }
     },
     "/api/library/{id}/download/{fileId}": {
@@ -4935,6 +4987,18 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "UploadCoverRequest": {
+        "type": "object",
+        "required": [
+          "file"
+        ],
+        "properties": {
+          "file": {
+            "type": "string",
+            "format": "binary"
           }
         }
       },

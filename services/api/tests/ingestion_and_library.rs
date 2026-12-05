@@ -13,6 +13,7 @@ use app::queue::scheduler;
 use app::queue::worker::Worker;
 use axum::body::Body;
 use axum::http::{Request, header};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use common::TestApp;
 use serde_json::json;
 use sqlx::PgPool;
@@ -61,6 +62,71 @@ fn minimal_epub(title: &str, author: &str) -> Vec<u8> {
         zip.finish().unwrap();
     }
     cursor.into_inner()
+}
+
+#[sqlx::test]
+async fn book_cover_upload_serves_replacement_and_checks_ownership(pool: PgPool) {
+    let app = TestApp::new(pool);
+    let owner = app.create_reader().await;
+    let viewer = app.create_reader().await;
+    let book_id: Uuid = sqlx::query_scalar(
+        "INSERT INTO books (created_by, title, status) VALUES ($1, 'Cover test', 'organized') RETURNING id",
+    )
+    .bind(owner.id)
+    .fetch_one(&app.pool)
+    .await
+    .unwrap();
+    let book_url = format!("/api/library/{book_id}");
+    let cover_url = format!("{book_url}/cover");
+    let owner_cookie = app.session_cookie_for(&owner).await;
+    let viewer_cookie = app.session_cookie_for(&viewer).await;
+    let upload = |cookie: &str, image: &[u8]| {
+        let mut body = b"--cover\r\nContent-Disposition: form-data; name=\"file\"; filename=\"cover\"\r\n\r\n".to_vec();
+        body.extend_from_slice(image);
+        body.extend_from_slice(b"\r\n--cover--\r\n");
+        app.router.clone().oneshot(
+            Request::put(cover_url.as_str())
+                .header(header::COOKIE, cookie)
+                .header(header::ORIGIN, "http://127.0.0.1:3000")
+                .header(header::CONTENT_TYPE, "multipart/form-data; boundary=cover")
+                .body(Body::from(body))
+                .unwrap(),
+        )
+    };
+
+    let png = STANDARD
+        .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/l2cAAAAASUVORK5CYII=")
+        .unwrap();
+    let gif = STANDARD
+        .decode("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7")
+        .unwrap();
+    assert_eq!(upload(&viewer_cookie, &png).await.unwrap().status(), 403);
+    assert_eq!(upload(&owner_cookie, b"plain text").await.unwrap().status(), 400);
+    assert_eq!(upload(&owner_cookie, &png).await.unwrap().status(), 200);
+    let old_path = books_repo::fetch_book_cover_path(&app.pool, book_id)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let first = app.get(&book_url).acting_as(&viewer).send().await.json();
+    let first_url = first["coverPath"].as_str().unwrap();
+    let response = app.get(first_url).acting_as(&viewer).send().await;
+    response.assert_ok();
+    assert_eq!(response.bytes, png);
+
+    assert_eq!(upload(&owner_cookie, &gif).await.unwrap().status(), 200);
+    let second = app.get(&book_url).acting_as(&viewer).send().await.json();
+    let second_url = second["coverPath"].as_str().unwrap();
+    assert_ne!(first_url, second_url);
+    let response = app.get(second_url).acting_as(&viewer).send().await;
+    response.assert_ok();
+    assert_eq!(response.headers[header::CONTENT_TYPE], "image/gif");
+    assert_eq!(response.bytes, gif);
+
+    app::jobs::maintenance::reconcile_pending_file_cleanups(&app.pool, &app.inbox_dir, &app.library_dir)
+        .await
+        .unwrap();
+    assert!(!std::path::Path::new(&old_path).exists());
 }
 
 #[sqlx::test]

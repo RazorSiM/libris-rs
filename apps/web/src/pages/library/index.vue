@@ -170,7 +170,7 @@ const rows = computed<LibraryRow[]>(() => {
     seriesIndex: book.seriesIndex ?? null,
     format: book.files[0]?.format ?? "—",
     genres: book.genres,
-    coverUrl: book.coverPath ? `/api/library/${book.id}/cover` : null,
+    coverUrl: book.coverPath ?? null,
     createdAt: book.createdAt,
   }));
 });

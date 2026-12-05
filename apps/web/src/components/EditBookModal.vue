@@ -31,6 +31,9 @@ const emit = defineEmits<{
 
 const toast = useToast();
 const { mutateAsync: editBook, isLoading: saving } = useEditBook();
+const { mutateAsync: uploadCover, isLoading: uploadingCover } = useUploadBookCover();
+const coverFile = shallowRef<File>();
+const coverInput = useTemplateRef<HTMLInputElement>("coverInput");
 
 const seriesIndexStringSchema = z
   .string()
@@ -104,6 +107,7 @@ watch(
       state.series = book.series ?? "";
       state.seriesIndex = book.seriesIndex?.toString() ?? "";
       state.coverUrl = book.coverUrl ?? "";
+      resetCoverFile();
       searchOpen.value = false;
       formRef.value?.clear();
     }
@@ -111,6 +115,38 @@ watch(
 );
 
 const initialQuery = computed(() => [book.title, book.author].filter(Boolean).join(" ").trim());
+
+function resetCoverFile() {
+  coverFile.value = undefined;
+  if (coverInput.value) coverInput.value.value = "";
+}
+
+function selectCover(event: Event) {
+  if (event.target instanceof HTMLInputElement) {
+    coverFile.value = event.target.files?.[0];
+  }
+}
+
+async function saveCover() {
+  const file = coverFile.value;
+  if (!file || uploadingCover.value || saving.value) return;
+  if (file.size > 5 * 1024 * 1024) {
+    toast.add({ title: "Cover must be at most 5 MiB", color: "error" });
+    return;
+  }
+  try {
+    await uploadCover({ id: book.id, file });
+    resetCoverFile();
+    state.coverUrl = "";
+    toast.add({ title: "Cover updated", color: "success" });
+    emit("saved");
+  } catch (error) {
+    toast.add({
+      title: error instanceof Error ? error.message : "Failed to upload cover",
+      color: "error",
+    });
+  }
+}
 
 function applyHardcoverHit(hit: HardcoverSearchHit) {
   const n = hit.normalized;
@@ -139,6 +175,7 @@ function parseList(str: string): string[] {
 }
 
 async function onSubmit(event: { data: z.output<typeof schema> }) {
+  if (uploadingCover.value) return;
   try {
     const d = event.data;
     await editBook({
@@ -170,7 +207,11 @@ async function onSubmit(event: { data: z.output<typeof schema> }) {
 </script>
 
 <template>
-  <UModal :open="open" @update:open="emit('update:open', $event)">
+  <UModal
+    :open="open"
+    :dismissible="!uploadingCover"
+    @update:open="emit('update:open', $event)"
+  >
     <template #header>
       <h3 class="text-lg font-semibold text-highlighted">Edit Metadata</h3>
     </template>
@@ -336,6 +377,34 @@ async function onSubmit(event: { data: z.output<typeof schema> }) {
               data-testid="field-coverUrl"
             />
           </UFormField>
+
+          <div class="space-y-2">
+            <label for="book-cover-file" class="block text-sm font-medium">Cover image file</label>
+            <div class="flex flex-wrap items-center gap-2">
+              <input
+                id="book-cover-file"
+                ref="coverInput"
+                type="file"
+                accept="image/jpeg,image/png,image/webp,image/gif"
+                aria-describedby="book-cover-file-hint"
+                class="max-w-full text-sm file:mr-2 file:rounded-md file:border-0 file:bg-elevated file:px-3 file:py-1.5 file:font-medium file:text-highlighted"
+                :disabled="uploadingCover || saving"
+                @change="selectCover"
+              />
+              <UButton
+                type="button"
+                label="Upload cover"
+                icon="i-lucide-upload"
+                variant="outline"
+                :disabled="!coverFile || saving"
+                :loading="uploadingCover"
+                @click="saveCover"
+              />
+            </div>
+            <p id="book-cover-file-hint" class="text-xs text-muted">
+              JPEG, PNG, WebP, or GIF up to 5 MiB. Upload saves the cover immediately.
+            </p>
+          </div>
         </div>
       </UForm>
     </template>
@@ -347,12 +416,14 @@ async function onSubmit(event: { data: z.output<typeof schema> }) {
           variant="outline"
           color="neutral"
           data-testid="cancel-btn"
+          :disabled="uploadingCover"
           @click="emit('update:open', false)"
         />
         <UButton
           label="Save"
           color="primary"
           :loading="saving"
+          :disabled="uploadingCover"
           data-testid="save-btn"
           @click="formRef?.submit()"
         />
