@@ -107,57 +107,70 @@ const FALLBACK_DARK: ChartTheme = {
   },
 };
 
-function readVar(styles: CSSStyleDeclaration, name: string, fallback: string): string {
-  const v = styles.getPropertyValue(name).trim();
-  return v || fallback;
-}
-
 function resolveFromDom(mode: "light" | "dark"): ChartTheme {
-  if (typeof document === "undefined") return mode === "dark" ? FALLBACK_DARK : FALLBACK_LIGHT;
   const base = mode === "dark" ? FALLBACK_DARK : FALLBACK_LIGHT;
+  if (typeof document === "undefined") return base;
+
+  const swatch = document.createElement("canvas");
+  swatch.width = swatch.height = 1;
+  const context = swatch.getContext("2d", { willReadFrequently: true });
+  if (!context) return base;
+
   const styles = getComputedStyle(document.documentElement);
-  // Nuxt UI exposes --ui-primary / --ui-bg-elevated / --ui-text / --ui-text-muted /
-  // --ui-border — read what's available, fall through to hand-tuned fallbacks.
-  const primary = readVar(styles, "--ui-primary", base.color[0]!);
+  const readColor = (name: string, fallback: string) => {
+    const color = styles.getPropertyValue(name).trim();
+    if (!color) return fallback;
+
+    // ECharts transforms colors for hover and tooltips using a parser that
+    // cannot read OKLCH or color-mix(). Let the browser render them to sRGB.
+    context.clearRect(0, 0, 1, 1);
+    context.fillStyle = fallback;
+    context.fillStyle = color;
+    context.fillRect(0, 0, 1, 1);
+    const [red, green, blue, alpha = 255] = context.getImageData(0, 0, 1, 1).data;
+    return `rgba(${red}, ${green}, ${blue}, ${alpha / 255})`;
+  };
+
+  const primary = readColor("--ui-primary", base.color[0]!);
   return {
     ...base,
     color: [primary, ...base.color.slice(1)],
-    textStyle: { color: readVar(styles, "--ui-text", base.textStyle.color) },
+    textStyle: { color: readColor("--ui-text", base.textStyle.color) },
     title: {
-      textStyle: { color: readVar(styles, "--ui-text-highlighted", base.title.textStyle.color) },
+      textStyle: { color: readColor("--ui-text-highlighted", base.title.textStyle.color) },
     },
     legend: {
-      textStyle: { color: readVar(styles, "--ui-text-toned", base.legend.textStyle.color) },
+      textStyle: { color: readColor("--ui-text-toned", base.legend.textStyle.color) },
     },
     tooltip: {
-      backgroundColor: readVar(styles, "--ui-bg-elevated", base.tooltip.backgroundColor),
-      borderColor: readVar(styles, "--ui-border", base.tooltip.borderColor),
-      textStyle: { color: readVar(styles, "--ui-text", base.tooltip.textStyle.color) },
+      backgroundColor: readColor("--ui-bg-elevated", base.tooltip.backgroundColor),
+      borderColor: readColor("--ui-border", base.tooltip.borderColor),
+      textStyle: { color: readColor("--ui-text", base.tooltip.textStyle.color) },
     },
     axisPointer: base.axisPointer,
     categoryAxis: {
       axisLine: {
         lineStyle: {
-          color: readVar(styles, "--ui-border", base.categoryAxis.axisLine.lineStyle.color),
+          color: readColor("--ui-border", base.categoryAxis.axisLine.lineStyle.color),
         },
       },
-      axisLabel: { color: readVar(styles, "--ui-text-muted", base.categoryAxis.axisLabel.color) },
+      axisLabel: { color: readColor("--ui-text-muted", base.categoryAxis.axisLabel.color) },
       splitLine: {
         lineStyle: {
-          color: readVar(styles, "--ui-border-muted", base.categoryAxis.splitLine.lineStyle.color),
+          color: readColor("--ui-border-muted", base.categoryAxis.splitLine.lineStyle.color),
         },
       },
     },
     valueAxis: {
       axisLine: {
         lineStyle: {
-          color: readVar(styles, "--ui-border", base.valueAxis.axisLine.lineStyle.color),
+          color: readColor("--ui-border", base.valueAxis.axisLine.lineStyle.color),
         },
       },
-      axisLabel: { color: readVar(styles, "--ui-text-muted", base.valueAxis.axisLabel.color) },
+      axisLabel: { color: readColor("--ui-text-muted", base.valueAxis.axisLabel.color) },
       splitLine: {
         lineStyle: {
-          color: readVar(styles, "--ui-border-muted", base.valueAxis.splitLine.lineStyle.color),
+          color: readColor("--ui-border-muted", base.valueAxis.splitLine.lineStyle.color),
         },
       },
     },
