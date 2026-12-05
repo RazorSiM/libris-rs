@@ -152,18 +152,20 @@ jobs:
             if [ -n "$PREV_TAG" ]; then
               START_TAG_ARGS="--notes-start-tag $PREV_TAG"
             fi
+            NOTES=$(printf '%s\n' \
+              '### Components' \
+              "- \`services/api\`: \`${API_VERSION}\`" \
+              "- \`apps/web\`: \`${WEB_VERSION}\`" \
+              '' \
+              '### Container Image' \
+              '```bash' \
+              "docker pull ${IMAGE}:${TAG}" \
+              '```')
             gh release create "$TAG" \
               --title "Libris ${TAG}" \
               --generate-notes \
               $START_TAG_ARGS \
-              --notes "### Components
-- \`services/api\`: \`${API_VERSION}\`
-- \`apps/web\`: \`${WEB_VERSION}\`
-
-### Container Image
-\`\`\`bash
-docker pull ${IMAGE}:${TAG}
-\`\`\`"
+              --notes "$NOTES"
           fi
 
       - name: Write summary
