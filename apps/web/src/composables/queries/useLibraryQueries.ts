@@ -50,7 +50,7 @@ export function useLibraryListQuery(params: {
             genre: params.genre.value || "",
             language: params.language.value || "",
             series: params.series.value || "",
-            uploaderId: params.uploaderId.value || "",
+            uploaderId: params.uploaderId.value || undefined,
             sort: params.sort.value,
           } as never,
         }),
