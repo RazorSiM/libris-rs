@@ -6,7 +6,7 @@ Libris compiles into a single unified container image that serves both the REST 
 
 ## Features
 
-- **Ebook Ingestion & Organization**: Watch an inbox folder (`inbox-watch`) or upload via the web UI (`EPUB`, `PDF`, `MOBI`, `AZW3`, `FB2`, `CBZ`, `CBR`), extract metadata and covers, embed EPUB metadata, and organize files into a clean library directory.
+- **Ebook Ingestion & Organization**: Watch an inbox folder (`inbox-watch`) or upload EPUB files via the web UI, extract metadata and covers, embed EPUB metadata, and organize files into a clean library directory.
 - **Metadata Enrichment & Hardcover Sync**: Search and refetch metadata, manage series, and synchronize reading progress/lists with [Hardcover](https://hardcover.app).
 - **OPDS 1.2 Catalog**: Browse, search, and download books from e-reader apps using scoped App Passwords over HTTP Basic Auth (`/opds`).
 - **KOReader Progress Sync (KoSync)**: Full `/kosync` protocol support for syncing reading progress and history across KOReader devices.
