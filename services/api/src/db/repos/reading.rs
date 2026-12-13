@@ -411,7 +411,7 @@ pub async fn get_kosync_progress(pool: &PgPool, user_id: i64, document: &str) ->
         "SELECT document, progress, percentage::float8 AS percentage, device, device_id, timestamp
          FROM reading_progress
          WHERE user_id = $1 AND document = $2
-         ORDER BY percentage DESC, timestamp DESC, updated_at DESC
+         ORDER BY (percentage > 0) DESC, timestamp DESC, updated_at DESC
          LIMIT 1",
     )
     .bind(user_id)
