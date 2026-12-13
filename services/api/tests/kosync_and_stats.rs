@@ -62,7 +62,7 @@ async fn kosync_auth_progress_and_stats_work(pool: PgPool) {
 }
 
 #[sqlx::test]
-async fn kosync_handoff_uses_latest_position_even_when_percentage_drops(pool: PgPool) {
+async fn kosync_handoff_prefers_recent_saves_within_one_percentage_point(pool: PgPool) {
     let app = TestApp::new(pool);
     let user = app.create_reader().await;
     let password = "test-sync-handoff";
@@ -108,7 +108,10 @@ async fn kosync_handoff_uses_latest_position_even_when_percentage_drops(pool: Pg
     });
     pull().await.assert_ok().assert_json(expected.clone());
 
-    // A reader opening at the cover can push before it pulls.
+    // In page mode the cover can be page 1 of 300, not 0%.
+    push("era", "/body/cover", 1.0 / 300.0).await.assert_ok();
+    pull().await.assert_ok().assert_json(expected.clone());
+
     push("era", "/body/cover", 0.0).await.assert_ok();
     pull().await.assert_ok().assert_json(expected);
 
@@ -117,4 +120,25 @@ async fn kosync_handoff_uses_latest_position_even_when_percentage_drops(pool: Pg
         .await
         .assert_ok()
         .assert_json(json!({ "device": "era", "progress": "/body/p[3]" }));
+
+    // A reconnecting device can upload an old queued position before pulling.
+    push("pixel", "/body/p[65]", 0.65).await.assert_ok();
+    push("era", "/body/p[20]", 0.20).await.assert_ok();
+    pull().await.assert_ok().assert_json(json!({ "device": "pixel" }));
+
+    // The tolerance includes exactly one percentage point, but no more.
+    push("era", "/body/p[63]", 0.6399).await.assert_ok();
+    pull().await.assert_ok().assert_json(json!({ "device": "pixel" }));
+    push("era", "/body/p[64]", 0.64).await.assert_ok();
+    pull().await.assert_ok().assert_json(json!({ "device": "era" }));
+
+    // Zero loses even inside the tolerance, unless all saves are zero.
+    push("pixel", "/body/p[1]", 0.005).await.assert_ok();
+    push("era", "/body/cover", 0.0).await.assert_ok();
+    pull().await.assert_ok().assert_json(json!({ "device": "pixel" }));
+    push("pixel", "/body/cover", 0.0).await.assert_ok();
+    pull()
+        .await
+        .assert_ok()
+        .assert_json(json!({ "device": "pixel", "percentage": 0.0 }));
 }
