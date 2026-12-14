@@ -152,7 +152,7 @@ Attach Traefik labels to `api` only:
    - Sync server URL: `https://books.example.com/kosync`
    - Username / password: your Libris KoSync credentials.
 
-When KOReader pulls progress, Libris chooses the furthest position among the devices' current saved positions. If positions are equal, it uses the most recent push.
+Libris returns the newest nonzero save within one percentage point of the furthest current device save. For example, a newer 15.03% save wins over 15.16%, but a delayed offline upload at 5% does not. This allows for pagination differences between devices. It also means an intentional rewind of more than one percentage point won’t sync while another device still has a further save. If all current saves are at 0%, the newest wins.
 
 ### Hardcover Sync
 
